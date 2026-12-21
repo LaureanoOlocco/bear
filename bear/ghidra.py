@@ -4,7 +4,6 @@ import fcntl
 import hashlib
 import json
 import os
-import shlex
 import shutil
 import time
 import uuid
@@ -19,7 +18,7 @@ class DisassembleRequest(GhidraRequest):
 
 
 def build_command(headless: str, binary: str, project: Path, reuse: bool,
-                  script_name: str, script_args: list[str]) -> str:
+                  script_name: str, script_args: list[str]) -> list[str]:
     script_dir = Path(__file__).with_name("ghidra_scripts")
     if not (script_dir / script_name).is_file():
         raise ValueError(f"Ghidra script not found: {script_name}")
@@ -30,7 +29,7 @@ def build_command(headless: str, binary: str, project: Path, reuse: bool,
     argv = [headless, str(project), "bear_project"]
     argv += ["-process", "-noanalysis"] if reuse else ["-import", binary]
     argv += ["-scriptPath", str(script_dir), "-postScript", script_name, *script_args]
-    return shlex.join(argv)
+    return argv
 
 
 def fingerprint(path: Path, check_cancelled: Callable[[], None]) -> dict:

@@ -79,6 +79,69 @@ def test_offline_startup_registers_tools_without_http_or_sleep(monkeypatch, http
     sleep.assert_not_called()
 
 
+def test_all_tools_advertise_effects_without_backend(server, http):
+    async def inspect_tools():
+        async with Client(server) as client:
+            return {tool.name: tool.annotations for tool in await client.list_tools()}
+
+    annotations = asyncio.run(inspect_tools())
+    http.assert_not_called()
+    assert len(annotations) == 49
+    for hints in annotations.values():
+        assert hints is not None
+        assert all(isinstance(value, bool) for value in (
+            hints.readOnlyHint, hints.destructiveHint, hints.idempotentHint, hints.openWorldHint,
+        ))
+        if hints.readOnlyHint:
+            assert not hints.destructiveHint and hints.idempotentHint
+    assert annotations["read_artifact"].readOnlyHint
+    assert annotations["delete_file"].destructiveHint
+    assert not annotations["modify_file"].idempotentHint
+    assert not annotations["pe_resources_extract"].readOnlyHint
+    assert annotations["execute_command"].openWorldHint
+    assert annotations["execute_python_script"].destructiveHint
+
+
+def test_token_sent_on_requests_without_leaking_into_errors(monkeypatch, caplog):
+    monkeypatch.setenv("BEAR_API_TOKEN", "test-secret")
+    client = bear_mcp.BearClient("https://backend.test/")
+    send = Mock(return_value=response(status=401))
+    monkeypatch.setattr(client.session, "send", send)
+    result = client.execute_command("true")
+    send.assert_called_once()
+    assert send.call_args.args[0].headers["Authorization"] == "Bearer test-secret"
+    assert not result["retryable"] and not result["outcome_unknown"]
+    assert "BEAR_API_TOKEN" in result["hint"]
+    assert "test-secret" not in str(result) + caplog.text
+
+
+def test_token_requires_secure_remote_transport(monkeypatch, http):
+    monkeypatch.setenv("BEAR_API_TOKEN", "test-secret")
+    with pytest.raises(ValueError, match="HTTPS"):
+        bear_mcp.BearClient("http://backend.test")
+    for host in ("localhost", "127.0.0.1", "[::1]"):
+        client = bear_mcp.BearClient(f"http://{host}:8888")
+        assert client.session.headers["Authorization"] == "Bearer test-secret"
+        assert not client.session.trust_env
+    http.assert_not_called()
+
+
+@pytest.mark.parametrize("value", [" ", "a b", "bad\nheader", "é"])
+def test_rejects_invalid_configured_token(monkeypatch, value):
+    monkeypatch.setenv("BEAR_API_TOKEN", value)
+    with pytest.raises(ValueError, match="BEAR_API_TOKEN"):
+        bear_mcp.BearClient("http://127.0.0.1")
+
+
+def test_http_timeout_is_independent_of_ghidra_timeout(server, bear_client, http):
+    bear_client.timeout = 42
+    invoke(server, "ghidra_functions", binary="test")
+    assert "timeout" not in http.call_args.kwargs["json"]
+    invoke(server, "ghidra_functions", binary="test", timeout=7)
+    assert http.call_args.kwargs["json"]["timeout"] == 7
+    assert http.call_args.kwargs["timeout"] == (3, 42)
+
+
 def test_registered_tools_recover_without_restarting_mcp(server, http, sleep):
     async def exercise():
         async with Client(server) as client:
@@ -230,7 +293,7 @@ def test_command_retries_only_known_connection_establishment_failures(bear_clien
     assert http.call_count == 3
     assert http.call_args_list == [call(
         "POST", "http://backend.test/api/command", timeout=(3, 300), allow_redirects=False,
-        json={"command": "true", "use_cache": False, "async_mode": False, "timeout": 300},
+        json={"command": "true", "use_cache": False, "async_mode": False},
     )] * 3
     assert sleep.call_args_list == [call(0.1), call(0.2)]
 
@@ -413,7 +476,7 @@ def test_generic_disassembly_does_not_fallback_on_analysis_failure(server, http)
 
     http.assert_called_once()
     assert http.call_args.kwargs["json"] == {
-        "binary": "sample.exe", "function": "all", "backend": "auto", "timeout": 300, "async_mode": False,
+        "binary": "sample.exe", "function": "all", "backend": "auto", "async_mode": False,
     }
 
 
@@ -424,11 +487,11 @@ def test_generic_disassembly_rejects_unknown_backend(server, http):
 
 @pytest.mark.parametrize("name,arguments,endpoint,expected", [
     ("execute_command", {"command": "true"}, "api/command",
-     {"command": "true", "use_cache": True, "async_mode": False, "timeout": 300}),
+     {"command": "true", "use_cache": True, "async_mode": False}),
     ("execute_command", {"command": "true", "use_cache": False, "async_mode": True, "timeout": 12}, "api/command",
      {"command": "true", "use_cache": False, "async_mode": True, "timeout": 12}),
     ("execute_python_script", {"script": "pass"}, "api/python/execute",
-     {"script": "pass", "env_name": "default", "async_mode": False, "timeout": 300}),
+     {"script": "pass", "env_name": "default", "async_mode": False}),
     ("execute_python_script", {"script": "pass", "env_name": "analysis", "filename": "job.py",
                                "async_mode": True, "timeout": 12}, "api/python/execute",
      {"script": "pass", "env_name": "analysis", "filename": "job.py", "async_mode": True, "timeout": 12}),

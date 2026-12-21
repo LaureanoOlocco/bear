@@ -1,6 +1,6 @@
 <div align="center">
 
-# BEAR v1.4
+# BEAR v1.5
 ### Binary Exploitation & Automated Reversing
 
 [![Python](https://img.shields.io/badge/Python-3.10--3.13-3776AB.svg?logo=python&logoColor=white)](https://www.python.org/)
@@ -64,10 +64,39 @@ sudo apt install gdb binwalk checksec binutils
 uv run bear-server
 ```
 
-The backend binds to `127.0.0.1:8888`. Check it with
-`curl http://127.0.0.1:8888/health`. Set `--port`/`BEAR_PORT` and
-`--host`/`BEAR_HOST` to change the listener. Do not expose this unauthenticated
-command-execution API to an untrusted network.
+The backend binds to `127.0.0.1:8888`. With the default settings, check it with
+`curl http://127.0.0.1:8888/health`. Use `/health?verbose=true` for the detected
+executable names and native implementations. Discovery checks the current PATH
+without running tools or adding entries to the command cache.
+
+### Access and file safety
+
+- Without a token, BEAR requires a loopback peer and a local `Host` header.
+  Any other process on the machine can access the API in this mode.
+- Set the same high-entropy `BEAR_API_TOKEN` in the backend and MCP process
+  environments to require `Authorization: Bearer <token>` on **all** requests,
+  including `/health` and `/docs`. The MCP client supplies the header automatically.
+  Generate a secret once with `python -c "import secrets; print(secrets.token_urlsafe(32))"`
+  and store it outside the repository.
+- `--host`/`BEAR_HOST` and `--port`/`BEAR_PORT` control the listener. `bear-server`
+  refuses a non-loopback bind without a token or with `--debug`. The backend
+  serves plain HTTP. Keep it local or on a protected network behind a TLS proxy.
+  The MCP client requires HTTPS to send a token outside loopback. Set a token
+  even for a local listener behind a reverse proxy.
+- File tools take relative paths under `/tmp/bear_files`. They reject absolute
+  paths, `..` components and symlink traversal. Use `.` to list the root.
+  The file and environment directories must belong to the server user and
+  must not be writable by other users. Binary analysis still accepts local
+  paths outside the file directory.
+- Tool wrappers pass arguments directly to subprocesses. `additional_args`
+  accepts quoted arguments; the shell does not expand variables, globs or
+  pipelines. Unterminated quotes produce a validation error. The generic
+  command endpoint still explicitly invokes a shell.
+
+**Only grant access to trusted users.** Commands, scripts, debugger inputs
+and tool-specific options can act with the server user's privileges. Use an
+isolated, unprivileged environment. The file API restrictions only apply to
+operations managed by that API.
 
 ### MCP Client Configuration
 
@@ -85,6 +114,10 @@ command-execution API to an untrusted network.
 ```
 
 **VS Code / Cursor**: Add to your MCP settings with the same configuration.
+
+MCP tools advertise read-only, destructive, idempotent and open-world hints.
+These help clients decide when to ask for confirmation. Access control is
+enforced separately by the API.
 
 The MCP process registers tools without waiting for backend health. It can start
 offline and use a restarted backend on subsequent calls. Connection establishment
@@ -136,6 +169,10 @@ Command execution, Python execution, strings, triage, and Ghidra endpoints accep
 or the MCP `get_task_status` tool. `GET /api/tasks?offset=0&limit=50` lists summaries.
 Command/Python and Ghidra subprocess `timeout` values are seconds of process
 execution, not queue waiting or project fingerprinting time.
+If omitted, the server uses `bear-server --timeout`, then `BEAR_TIMEOUT`, then
+300 seconds. The independent `bear-mcp --timeout` controls the HTTP read timeout
+(default 300 seconds). For long jobs, use `async_mode=true` to avoid keeping
+the HTTP request open.
 
 `progress_percent` is `null` for tools without measurable progress, with `stage`,
 elapsed runtime and bounded stdout/stderr previews instead. Resource batches
@@ -189,6 +226,8 @@ resource and batches to 256 MiB total; explicit limits are capped by the schema.
 
 | Setting | Default | Purpose |
 |---------|---------|---------|
+| `BEAR_API_TOKEN` | unset | Shared Bearer token for the backend and MCP client |
+| `BEAR_TIMEOUT` | 300 | Default subprocess timeout in seconds (1–86400) |
 | `BEAR_TASK_WORKERS` | 4 | Concurrent async jobs |
 | `BEAR_MAX_PENDING_TASKS` | 100 | Running plus queued job limit |
 | `BEAR_MAX_TASKS` | 1000 | In-memory task-history cap |
@@ -218,6 +257,8 @@ succeeded: inspect the response's `success` field.
 bear/
   server.py          # FastAPI backend
   mcp.py             # FastMCP server wrapper
+  config.py          # Access and timeout settings
+  files.py           # Directory-relative file operations
   models.py          # Pydantic request models
   analysis.py        # Bounded native analysis and PE resources
   artifacts.py       # Lossless paged outputs
@@ -258,4 +299,5 @@ This tool is intended for:
 
 ## License
 
-MIT License
+BEAR is derived from [HexStrike AI](https://github.com/0x4m4/hexstrike-ai).
+See the [MIT License](LICENSE) for copyright notices and terms.

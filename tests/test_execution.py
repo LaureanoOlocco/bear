@@ -306,6 +306,15 @@ def test_shell_strings_and_argv_lists_keep_their_execution_modes():
     assert argv["stdout"] == "$(not-a-shell-command); literal"
 
 
+def test_api_token_is_not_inherited_by_commands(monkeypatch):
+    monkeypatch.setenv("BEAR_API_TOKEN", "test-secret")
+    result = server.execute_command([
+        sys.executable, "-c", "import os; print('BEAR_API_TOKEN' in os.environ)",
+    ], use_cache=False)
+    assert result["success"]
+    assert result["stdout"].strip() == "False"
+
+
 def test_cache_logs_outcomes_without_command_or_output_secrets(caplog):
     caplog.set_level("INFO", logger=server.__name__)
     command = [sys.executable, "-c", "print('secret-token-123')"]

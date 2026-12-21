@@ -4,10 +4,13 @@ Tests for the BEAR API endpoints with mocked command execution
 """
 
 import os
+import shlex
+from pathlib import Path
 from unittest.mock import patch, MagicMock
 
 import pytest
 from fastapi.testclient import TestClient
+from hypothesis import example, given, strategies as st
 
 import bear.server as bear_server
 from bear.server import app
@@ -16,7 +19,7 @@ from bear.server import app
 @pytest.fixture
 def client():
     """Create a test client for the FastAPI app"""
-    yield TestClient(app)
+    yield TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000))
 
 
 @pytest.fixture
@@ -24,6 +27,60 @@ def mock_execute_command():
     """Mock the execute_command function"""
     with patch('bear.server.execute_command') as mock:
         yield mock
+
+
+class TestAccess:
+    @pytest.mark.parametrize("host", ["localhost:8888", "127.0.0.2", "[::1]:8888"])
+    def test_loopback_without_token(self, client, host):
+        assert client.get("/api/tasks", headers={"Host": host}).status_code == 200
+
+    @pytest.mark.parametrize("host", ["localhost.example", "example.org", "127.0.0.1@other", "localhost:bad"])
+    def test_foreign_host_rejected_before_execution(self, client, host, mock_execute_command):
+        response = client.post("/api/command", headers={"Host": host}, json={"command": "true"})
+        assert response.status_code == 403
+        mock_execute_command.assert_not_called()
+
+    def test_remote_peer_cannot_supply_local_host(self):
+        with TestClient(app, base_url="http://localhost", client=("192.0.2.5", 50000)) as remote:
+            assert remote.get("/api/tasks").status_code == 403
+
+    @pytest.mark.parametrize("path", ["/health", "/api/tasks", "/openapi.json", "/api/artifacts/invalid"])
+    def test_token_applies_to_all_routes(self, client, path, monkeypatch):
+        monkeypatch.setattr(bear_server, "API_TOKEN", "test-secret")
+        response = client.get(path)
+        assert response.status_code == 401
+        assert response.headers["www-authenticate"] == "Bearer"
+
+    def test_token_required_before_body_validation(self, client, monkeypatch, mock_execute_command):
+        monkeypatch.setattr(bear_server, "API_TOKEN", "test-secret")
+        for headers in [
+            {"Authorization": "Bearer incorrect"}, {"Authorization": "Basic test-secret"},
+            [("Authorization", "Bearer test-secret"), ("Authorization", "Bearer test-secret")],
+        ]:
+            response = client.post("/api/command", headers=headers, json={})
+            assert response.status_code == 401
+            assert "test-secret" not in response.text
+        mock_execute_command.assert_not_called()
+        response = client.get("/api/tasks", headers={"Authorization": "Bearer test-secret"})
+        assert response.status_code == 200
+
+    @pytest.mark.parametrize("host,token,debug,allowed", [
+        ("0.0.0.0", "", False, False), ("::", "", False, False),
+        ("192.0.2.5", "test-secret", True, False), ("0.0.0.0", "test-secret", False, True),
+        ("localhost", "", False, True), ("::1", "", False, True),
+    ])
+    def test_bind_policy(self, monkeypatch, host, token, debug, allowed):
+        monkeypatch.setattr(bear_server, "API_TOKEN", token)
+        monkeypatch.setattr(bear_server.sys, "argv", ["bear-server", "--host", host] + (["--debug"] if debug else []))
+        with patch.object(bear_server.uvicorn, "run") as launch:
+            if allowed:
+                bear_server.main()
+                assert launch.call_args.kwargs["host"] == host
+                assert not launch.call_args.kwargs["proxy_headers"]
+            else:
+                with pytest.raises(SystemExit):
+                    bear_server.main()
+                launch.assert_not_called()
 
 
 class TestHealthEndpoints:
@@ -35,6 +92,23 @@ class TestHealthEndpoints:
         assert response.status_code == 200
         data = response.json()
         assert data['status'] == 'healthy'
+        assert data["total_tools_count"] == len(data["tools_status"])
+        assert data["total_tools_available"] == sum(data["tools_status"].values())
+
+    def test_no_commands_or_stale_results(self, client, monkeypatch, mock_execute_command):
+        installed = {"r2", "one_gadget", "ROPgadget"}
+        monkeypatch.setattr(bear_server.shutil, "which", lambda name: name if name in installed else None)
+        monkeypatch.setattr(bear_server, "find_ghidra_headless", lambda: "/opt/analyzeHeadless")
+        data = client.get("/health?verbose=true").json()
+        assert data["total_tools_available"] == 5
+        assert data["tools_detail"]["strings"] == "native"
+        assert data["tools_detail"]["radare2"] == "r2"
+        assert data["tools_status"]["one-gadget"] and data["tools_status"]["ropgadget"]
+        installed.clear()
+        data = client.get("/health").json()
+        assert data["total_tools_available"] == 2
+        assert "tools_detail" not in data
+        mock_execute_command.assert_not_called()
 
     def test_cache_stats(self, client):
         """Test /api/cache/stats endpoint"""
@@ -42,6 +116,145 @@ class TestHealthEndpoints:
         assert response.status_code == 200
         data = response.json()
         assert isinstance(data, dict)
+
+
+class TestFileOperations:
+    @pytest.fixture
+    def files(self, tmp_path, monkeypatch):
+        manager = bear_server.FileOperationsManager(str(tmp_path / "files"))
+        monkeypatch.setattr(bear_server, "file_manager", manager)
+        return manager
+
+    def test_relative_file_roundtrip(self, files, client):
+        name = "nested/test file"
+        assert client.post("/api/files/create", json={"filename": name, "content": "abc"}).json()["success"]
+        assert files.modify_file(name, "ñ")["success"]
+        assert files.modify_file(name, "!", append=True)["success"]
+        assert (files.base_dir / name).read_text() == "ñ!"
+        assert files.list_files("nested")["files"][0]["size"] == 3
+        assert files.delete_file("nested")["success"]
+        assert files.list_files()["files"] == []
+
+    def test_rejects_paths_outside_directory_and_links(self, files, tmp_path):
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        target = outside / "target"
+        target.write_text("original")
+        (files.base_dir / "dirlink").symlink_to(outside)
+        (files.base_dir / "filelink").symlink_to(target)
+        for name in [str(target), "../outside/target", "dirlink/target", "filelink"]:
+            assert not files.create_file(name, "changed")["success"]
+            assert not files.modify_file(name, "changed")["success"]
+            assert not files.delete_file(name)["success"]
+        for name in [str(outside), "../outside", "dirlink"]:
+            assert not files.list_files(name)["success"]
+        assert files.list_files()["files"] == []
+        assert target.read_text() == "original"
+
+    def test_unlink_nested_symlinks_without_following_them(self, files, tmp_path):
+        target = tmp_path / "original"
+        target.write_text("safe")
+        files.create_file("a/b/file", "x")
+        (files.base_dir / "a/link").symlink_to(tmp_path)
+        assert files.delete_file("a")["success"]
+        assert target.read_text() == "safe"
+
+    def test_hardlink_does_not_allow_overwriting_outside_file(self, files, tmp_path):
+        target = tmp_path / "original"
+        target.write_text("safe")
+        os.link(target, files.base_dir / "other")
+        assert not files.create_file("other", "oops")["success"]
+        assert target.read_text() == "safe"
+
+    @pytest.mark.parametrize("name", ["", ".", "./", "a/..", ".."])
+    def test_protects_root(self, files, name):
+        assert not files.delete_file(name)["success"]
+        assert files.base_dir.is_dir()
+
+    def test_environment_symlink_is_rejected(self, tmp_path):
+        manager = bear_server.PythonEnvironmentManager(str(tmp_path / "envs"))
+        (manager.base_dir / "other").symlink_to(tmp_path)
+        with pytest.raises(ValueError, match="symbolic"):
+            manager.create_venv("other")
+
+
+def test_process_timeout_default_and_override(monkeypatch, client, mock_execute_command):
+    monkeypatch.setenv("BEAR_TIMEOUT", "17")
+    mock_execute_command.return_value = {"success": True}
+    client.post("/api/command", json={"command": "true"})
+    assert mock_execute_command.call_args.args[2] == 17
+    client.post("/api/command", json={"command": "true", "timeout": 9})
+    assert mock_execute_command.call_args.args[2] == 9
+    assert bear_server.EnhancedCommandExecutor(["true"]).timeout == 17
+    assert bear_server.PythonExecuteRequest(script="pass").timeout == 17
+    assert bear_server.DisassembleRequest(binary="file").timeout == 17
+    assert bear_server.GhidraXrefsRequest(binary="file", target="x").timeout == 17
+    assert bear_server.GhidraFunctionsRequest(binary="file").timeout == 17
+    assert bear_server.GhidraCallgraphRequest(binary="file").timeout == 17
+
+
+def test_timeout_cli_overrides_environment(monkeypatch):
+    monkeypatch.setenv("BEAR_TIMEOUT", "23")
+    monkeypatch.setattr(bear_server.sys, "argv", ["bear-server", "--host", "127.0.0.1", "--timeout", "19"])
+    with patch.object(bear_server.uvicorn, "run") as launch:
+        bear_server.main()
+        launch.assert_called_once()
+    assert bear_server.GenericCommandRequest(command="true").timeout == 19
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "86401", "wrong"])
+def test_invalid_timeout_stops_launch(monkeypatch, value):
+    monkeypatch.setenv("BEAR_TIMEOUT", value)
+    monkeypatch.setattr(bear_server.sys, "argv", ["bear-server", "--host", "127.0.0.1"])
+    with patch.object(bear_server.uvicorn, "run") as launch, pytest.raises(SystemExit):
+        bear_server.main()
+    launch.assert_not_called()
+
+
+@given(st.lists(st.text(alphabet=st.characters(exclude_characters="\0"))))
+@example(["", "two words", "quoted 'value'", ";", "$HOME", "*.txt"])
+def test_argument_boundaries_survive_quoting(arguments):
+    params = bear_server.ObjdumpRequest(binary="file with spaces", additional_args=shlex.join(arguments))
+    with patch.object(bear_server, "execute_command") as execute:
+        bear_server.objdump(params)
+    assert execute.call_args.args[0] == ["objdump", "-M", "intel", "-d", *arguments, "--", params.binary]
+
+
+@pytest.mark.parametrize("route,inputs", [
+    ("binwalk", {"file_path": "-input file"}),
+    ("objdump", {"binary": "two words", "section": "abc def"}),
+    ("readelf", {"binary": "/bin/ls"}),
+    ("xxd", {"file_path": "two words"}), ("hexdump", {"file_path": "two words"}),
+    ("gdb", {"binary": "two words"}), ("gdb-gef", {"binary": "two words"}),
+    ("gdb-peda", {"binary": "two words"}), ("radare2", {"binary": "two words"}),
+    ("ropgadget", {"binary": "two words"}), ("ropper", {"binary": "two words"}),
+    ("one-gadget", {"libc_path": "two words"}), ("pwntools", {"script_content": "pass"}),
+    ("libc-database", {"symbols": "two words"}), ("pwninit", {"binary": "two words"}),
+])
+def test_wrappers_bypass_shell(client, mock_execute_command, route, inputs):
+    mock_execute_command.return_value = {"success": True}
+    inputs = {**inputs, "additional_args": "'one argument; $HOME'"}
+    response = client.post("/api/tools/" + route, json=inputs)
+    assert response.status_code == 200, response.text
+    argv = mock_execute_command.call_args.args[0]
+    assert isinstance(argv, list)
+    assert "one argument; $HOME" in argv
+
+
+def test_invalid_quoting_returns_400_without_launch(client, mock_execute_command):
+    response = client.post("/api/tools/xxd", json={"file_path": "test", "additional_args": "'"})
+    assert response.status_code == 400
+    mock_execute_command.assert_not_called()
+
+
+def test_script_cleanup_on_failure():
+    with pytest.raises(RuntimeError), bear_server.temporary_script("abc") as first:
+        with bear_server.temporary_script("def") as second:
+            assert first != second
+            assert Path(first).read_text() == "abc"
+            assert Path(first).stat().st_mode & 0o077 == 0
+            raise RuntimeError("interrupted")
+    assert not Path(first).exists() and not Path(second).exists()
 
 
 class TestTriageEndpoints:
@@ -67,6 +280,7 @@ class TestTriageEndpoints:
         assert data['summary']['sha256'] == hashlib.sha256(binary.read_bytes()).hexdigest()
         assert 'checksec' in data['checks']
         assert mock_execute.call_count == 3
+        assert all(isinstance(call.args[0], list) for call in mock_execute.call_args_list)
 
     def test_triage_binary_missing_binary(self, client):
         """Test triage validation when binary is missing"""
@@ -78,9 +292,6 @@ class TestTriageEndpoints:
 
 @pytest.fixture
 def ghidra_files(tmp_path, monkeypatch):
-    import shlex
-    from pathlib import Path
-
     binary = tmp_path / "a binary 'with quotes' $(touch nope)"
     binary.write_bytes(b"binary version one")
     headless = tmp_path / "Ghidra installation" / "support" / "analyzeHeadless"
@@ -101,8 +312,8 @@ def ghidra_files(tmp_path, monkeypatch):
     })
 
     def execute(command, **kwargs):
-        argv = shlex.split(command)
-        project = Path(argv[1])
+        assert isinstance(command, list)
+        project = Path(command[1])
         (project / "bear_project.gpr").touch()
         (project / "bear_project.rep").mkdir(exist_ok=True)
         return output(command, **kwargs)
@@ -116,13 +327,15 @@ class TestGhidraEndpoints:
 
     @patch('glob.glob')
     @patch('bear.server.shutil.which')
-    @patch('bear.server.os.path.exists')
-    def test_find_ghidra_headless_searches_home_ghidra(self, mock_exists,
+    @patch('bear.server.os.access')
+    @patch('bear.server.os.path.isfile')
+    def test_find_ghidra_headless_searches_home_ghidra(self, mock_isfile, mock_access,
                                                        mock_which, mock_glob):
         """Test Ghidra discovery supports ~/Ghidra/<version> installs."""
         expected = os.path.expanduser('~/Ghidra/ghidra_12.1_PUBLIC/support/analyzeHeadless')
         mock_which.return_value = None
-        mock_exists.return_value = False
+        mock_isfile.side_effect = lambda path: path == expected
+        mock_access.return_value = True
         mock_glob.side_effect = (
             lambda pattern: [expected]
             if pattern == os.path.expanduser('~/Ghidra/*/support/analyzeHeadless')
@@ -130,6 +343,8 @@ class TestGhidraEndpoints:
         )
 
         assert bear_server.find_ghidra_headless() == expected
+        mock_access.return_value = False
+        assert bear_server.find_ghidra_headless() is None
 
     def test_ghidra_decompile_missing_binary(self, client):
         """Test ghidra/decompile endpoint returns error when binary is missing"""
@@ -306,15 +521,13 @@ INFO REPORT: Import succeeded''',
         assert 'vuln' in data['callgraph']['main']
 
     def test_reuse_across_all_modes_and_invalidation(self, ghidra_files, client):
-        import shlex
-
         binary, headless, execute = ghidra_files
         for mode in ('decompile', 'disassemble', 'functions', 'xrefs', 'callgraph'):
             params = {'binary': str(binary)}
             if mode == 'xrefs':
                 params['target'] = 'main'
             assert client.post('/api/tools/ghidra/' + mode, json=params).json()['success']
-        commands = [shlex.split(call.args[0]) for call in execute.call_args_list]
+        commands = [call.args[0] for call in execute.call_args_list]
         assert '-import' in commands[0]
         assert all('-process' in argv and '-noanalysis' in argv for argv in commands[1:])
         assert len({argv[1] for argv in commands}) == 1
@@ -325,19 +538,18 @@ INFO REPORT: Import succeeded''',
         binary.write_bytes(b'binary version two')
         os.utime(binary, ns=(old_stat.st_atime_ns, old_stat.st_mtime_ns))
         assert client.post('/api/tools/ghidra/functions', json={'binary': str(binary)}).json()['success']
-        changed = shlex.split(execute.call_args.args[0])
+        changed = execute.call_args.args[0]
         assert '-import' in changed and changed[1] != commands[0][1]
         properties = headless.parent.parent / 'Ghidra' / 'application.properties'
         properties.write_text('application.version=12.2')
         assert client.post('/api/tools/ghidra/functions', json={'binary': str(binary)}).json()['success']
-        upgraded = shlex.split(execute.call_args.args[0])
+        upgraded = execute.call_args.args[0]
         assert '-import' in upgraded and upgraded[1] != changed[1]
         headless.write_text('launcher version two')
         assert client.post('/api/tools/ghidra/functions', json={'binary': str(binary)}).json()['success']
-        assert '-import' in shlex.split(execute.call_args.args[0])
+        assert '-import' in execute.call_args.args[0]
 
     def test_four_parallel_calls_serialize_one_import(self, ghidra_files):
-        import shlex
         import threading
         import time
         from concurrent.futures import ThreadPoolExecutor
@@ -369,7 +581,7 @@ INFO REPORT: Import succeeded''',
             results = list(pool.map(request, range(4)))
         assert all(result['success'] for result in results)
         assert maximum == 1
-        commands = [shlex.split(call.args[0]) for call in execute.call_args_list]
+        commands = [call.args[0] for call in execute.call_args_list]
         assert sum('-import' in argv for argv in commands) == 1
         assert sum('-process' in argv for argv in commands) == 3
         assert len({argv[1] for argv in commands}) == 1
@@ -385,8 +597,6 @@ INFO REPORT: Import succeeded''',
     ])
     @pytest.mark.parametrize('already_ready', [False, True])
     def test_failure_recovery(self, failure, already_ready, ghidra_files, client):
-        import shlex
-
         binary, _, execute = ghidra_files
         params = {'binary': str(binary)}
         if already_ready:
@@ -394,25 +604,23 @@ INFO REPORT: Import succeeded''',
         success = execute.return_value
         execute.return_value = failure
         assert not client.post('/api/tools/ghidra/functions', json=params).json()['success']
-        failed_dir = shlex.split(execute.call_args.args[0])[1]
+        failed_dir = execute.call_args.args[0][1]
         execute.return_value = success
         assert client.post('/api/tools/ghidra/functions', json=params).json()['success']
-        recovered = shlex.split(execute.call_args.args[0])
+        recovered = execute.call_args.args[0]
         assert '-import' in recovered
         assert recovered[1] != failed_dir
 
     def test_exception_does_not_poison_project(self, ghidra_files):
-        import shlex
-
         binary, _, execute = ghidra_files
         params = bear_server.GhidraFunctionsRequest(binary=str(binary))
         execute.side_effect = RuntimeError('executor interrupted')
         with pytest.raises(RuntimeError, match='interrupted'):
             bear_server.ghidra_functions(params)
-        failed = shlex.split(execute.call_args.args[0])[1]
+        failed = execute.call_args.args[0][1]
         execute.side_effect = None
         assert bear_server.ghidra_functions(params)['success']
-        recovered = shlex.split(execute.call_args.args[0])
+        recovered = execute.call_args.args[0]
         assert '-import' in recovered and recovered[1] != failed
 
     @pytest.mark.parametrize('mode', ['decompile', 'disassemble', 'functions', 'xrefs', 'callgraph', 'generic'])
@@ -454,7 +662,6 @@ INFO REPORT: Import succeeded''',
 
     @pytest.mark.parametrize('backend', ['auto', 'ghidra'])
     def test_default_disassembly_uses_ghidra(self, backend, ghidra_files, client):
-        import shlex
 
         binary, _, execute = ghidra_files
         params = {'binary': str(binary)}
@@ -463,7 +670,7 @@ INFO REPORT: Import succeeded''',
         result = client.post('/api/tools/disassemble', json=params).json()
         assert result['success'] and result['backend'] == 'ghidra'
         assert 'disassembled' in result
-        assert 'DisassembleFunction.java' in shlex.split(execute.call_args.args[0])
+        assert 'DisassembleFunction.java' in execute.call_args.args[0]
 
     def test_disassembly_does_not_fallback_on_ghidra_failure(self, ghidra_files, client):
         binary, _, execute = ghidra_files
@@ -480,7 +687,6 @@ INFO REPORT: Import succeeded''',
     ])
     def test_query_errors_are_failures_without_losing_saved_project(self, ghidra_files, client, mode, payload):
         import json
-        import shlex
 
         binary, _, execute = ghidra_files
         execute.return_value = {'success': True, 'stdout':
@@ -490,15 +696,13 @@ INFO REPORT: Import succeeded''',
         first = client.post('/api/tools/ghidra/' + mode, json=params).json()
         assert first['success'] is False and first['error']
         assert first['partial'] == bool(payload.get('functions'))
-        assert '-import' in shlex.split(execute.call_args.args[0])
+        assert '-import' in execute.call_args.args[0]
         second = client.post('/api/tools/ghidra/' + mode, json=params).json()
         assert second['success'] is False
-        assert '-process' in shlex.split(execute.call_args.args[0])
+        assert '-process' in execute.call_args.args[0]
 
     @pytest.mark.parametrize('backend', ['auto', 'objdump', 'ghidra'])
     def test_disassembly_backend_when_ghidra_unavailable(self, backend, ghidra_files, client, monkeypatch):
-        import shlex
-
         binary, _, _ = ghidra_files
         monkeypatch.setattr(bear_server, 'find_ghidra_headless', lambda: None)
         execute = MagicMock(return_value={'success': True, 'stdout': 'assembly'})
@@ -509,16 +713,14 @@ INFO REPORT: Import succeeded''',
             execute.assert_not_called()
         else:
             assert response.json()['backend'] == 'objdump'
-            assert shlex.split(execute.call_args.args[0]) == ['objdump', '-M', 'intel', '-d', '--', str(binary)]
+            assert execute.call_args.args[0] == ['objdump', '-M', 'intel', '-d', '--', str(binary)]
 
     def test_argv_quotes_targets_and_rejects_headless_flags(self, ghidra_files, client):
-        import shlex
-
         binary, headless, execute = ghidra_files
         target = 'name "quoted" $(touch nope); `id`'
         response = client.post('/api/tools/ghidra/decompile', json={'binary': str(binary), 'function': target})
         assert response.json()['success']
-        argv = shlex.split(execute.call_args.args[0])
+        argv = execute.call_args.args[0]
         assert argv[0] == str(headless)
         assert argv[argv.index('-import') + 1] == str(binary)
         assert argv[-1] == target
@@ -608,8 +810,6 @@ print(json.dumps(run_project(sys.argv[1], sys.argv[2], operation, lambda: None, 
         assert execute.call_count == 1
 
     def test_changed_during_analysis_is_not_reused(self, ghidra_files, client):
-        import shlex
-
         binary, _, execute = ghidra_files
         success = execute.return_value
 
@@ -622,21 +822,19 @@ print(json.dumps(run_project(sys.argv[1], sys.argv[2], operation, lambda: None, 
         assert not result['success'] and 'changed' in result['error']
         execute.side_effect = None
         assert client.post('/api/tools/ghidra/functions', json={'binary': str(binary)}).json()['success']
-        assert '-import' in shlex.split(execute.call_args.args[0])
+        assert '-import' in execute.call_args.args[0]
 
     def test_missing_project_files_are_not_marked_ready(self, ghidra_files, client, monkeypatch):
-        import shlex
-
         binary, _, output = ghidra_files
         real_fixture_execute = bear_server.execute_command
         execute = MagicMock(return_value=output.return_value)
         monkeypatch.setattr(bear_server, 'execute_command', execute)
         result = client.post('/api/tools/ghidra/functions', json={'binary': str(binary)}).json()
         assert not result['success'] and 'save' in result['error']
-        failed = shlex.split(execute.call_args.args[0])[1]
+        failed = execute.call_args.args[0][1]
         monkeypatch.setattr(bear_server, 'execute_command', real_fixture_execute)
         assert client.post('/api/tools/ghidra/functions', json={'binary': str(binary)}).json()['success']
-        recovered = shlex.split(output.call_args.args[0])
+        recovered = output.call_args.args[0]
         assert '-import' in recovered and recovered[1] != failed
 
     def test_hidden_project_path_rejected_before_launch(self, ghidra_files, client, monkeypatch, tmp_path):
@@ -960,7 +1158,7 @@ def task_client(tmp_path, monkeypatch):
     monkeypatch.setattr(bear_server, 'TASK_WORKERS', 2)
     monkeypatch.setattr(bear_server, 'MAX_PENDING_TASKS', 10)
     monkeypatch.setattr(bear_server, 'python_env_manager', bear_server.PythonEnvironmentManager(str(tmp_path / 'envs')))
-    with TestClient(app) as test_client:
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000)) as test_client:
         yield test_client
 
 
@@ -982,7 +1180,6 @@ class TestTaskExecution:
     def test_command_async_has_bounded_result_and_lossless_artifacts(self, task_client):
         import base64
         import json
-        import shlex
         import sys
         from bear import artifacts
 
@@ -1005,7 +1202,6 @@ class TestTaskExecution:
         assert artifacts.artifact_path(handle).is_file()
 
     def test_cancel_identical_commands_targets_only_one_job(self, task_client):
-        import shlex
         import sys
 
         command = shlex.join([sys.executable, '-u', '-c', 'import time; print("ready"); time.sleep(60)'])

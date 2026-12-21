@@ -24,9 +24,11 @@ Framework: FastAPI with enhanced command execution and caching
 """
 
 import argparse
+import hmac
 import json
 import logging
 import os
+import shlex
 import subprocess
 import sys
 import threading
@@ -39,8 +41,7 @@ import asyncio
 import tempfile
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager
-from datetime import datetime
+from contextlib import asynccontextmanager, contextmanager
 from typing import Dict, Any, Optional
 from pathlib import Path
 from diskcache import Cache as DiskCache
@@ -50,6 +51,9 @@ from fastapi.responses import JSONResponse
 import psutil
 import uvicorn
 
+from bear import __version__ as VERSION
+from bear.config import api_token, command_timeout, is_loopback, local_authority
+from bear.files import FileOperationsManager, private_directory
 from bear.models import (
     BinwalkRequest,
     ChecksecRequest,
@@ -113,6 +117,7 @@ logging.getLogger('uvicorn.access').setLevel(logging.WARNING)
 @asynccontextmanager
 async def lifespan(app):
     global task_executor
+    command_timeout()  # Validate configuration even when launched directly via ASGI.
     yield
     with task_lock:
         for info in task_results.values():
@@ -124,9 +129,28 @@ async def lifespan(app):
         await asyncio.to_thread(executor.shutdown, wait=True)
 
 
-app = FastAPI(title="BEAR", version="1.4.0", lifespan=lifespan,
+API_TOKEN = api_token()
+app = FastAPI(title="BEAR", version=VERSION, lifespan=lifespan,
               default_response_class=BoundedJSONResponse)
 app.include_router(analysis_router)
+
+
+@app.middleware("http")
+async def require_access(request: Request, call_next):
+    """Protect every route, including health, artifacts and generated docs."""
+    if API_TOKEN:
+        headers = request.headers.getlist("authorization")
+        scheme, _, supplied = headers[0].partition(" ") if len(headers) == 1 else ("", "", "")
+        if scheme.lower() != "bearer" or not hmac.compare_digest(supplied.encode(), API_TOKEN.encode()):
+            return JSONResponse({"error": "Unauthorized"}, status_code=401,
+                                headers={"WWW-Authenticate": "Bearer"})
+    else:
+        # Check the peer as well as Host: direct ASGI launches can bypass main().
+        hosts = request.headers.getlist("host")
+        if (request.client is None or not is_loopback(request.client.host)
+                or len(hosts) != 1 or not local_authority(hosts[0])):
+            return JSONResponse({"error": "Local access only"}, status_code=403)
+    return await call_next(request)
 
 
 @app.exception_handler(RequestValidationError)
@@ -157,10 +181,8 @@ async def generic_exception_handler(request: Request, exc: Exception):
 API_PORT = int(os.environ.get('BEAR_PORT', 8888))
 API_HOST = os.environ.get('BEAR_HOST', '127.0.0.1')
 DEBUG_MODE = False
-VERSION = "1.4.0"
 
 # Command execution settings
-COMMAND_TIMEOUT = int(os.environ.get('BEAR_TIMEOUT', 300))
 CACHE_SIZE = int(os.environ.get('BEAR_CACHE_SIZE', 1000))
 CACHE_TTL = int(os.environ.get('BEAR_CACHE_TTL', 3600))
 CACHE_DIR = os.environ.get('BEAR_CACHE_DIR', '.bear_cache')
@@ -181,13 +203,13 @@ MAX_PENDING_TASKS = max(1, int(os.environ.get("BEAR_MAX_PENDING_TASKS", 100)))
 TASK_TTL = max(1, int(os.environ.get("BEAR_TASK_TTL", 86400)))
 
 
-def cleanup_temp_file(filepath):
-    """Safely remove a temporary file"""
-    if filepath and os.path.exists(filepath):
-        try:
-            os.remove(filepath)
-        except:
-            pass
+@contextmanager
+def temporary_script(content: str, suffix: str = ".txt"):
+    """Keep user scripts private and unique, including during concurrent calls."""
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=suffix) as script:
+        script.write(content)
+        script.flush()
+        yield script.name
 
 
 # ============================================================================
@@ -227,14 +249,14 @@ class BearCache:
             normalized["_file_fingerprints"] = fingerprints
         return normalized
 
-    def _generate_key(self, command: str, params: Dict[str, Any]) -> str:
+    def _generate_key(self, command: str | list[str], params: Dict[str, Any]) -> str:
         key_data = json.dumps({
             "command": command,
             "params": self._normalize_params(params),
         }, sort_keys=True, default=str)
         return hashlib.sha256(key_data.encode()).hexdigest()
 
-    def get(self, command: str, params: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    def get(self, command: str | list[str], params: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         key = self._generate_key(command, params)
         sentinel = object()
         data = self.cache.get(key, default=sentinel)
@@ -252,7 +274,7 @@ class BearCache:
             with self.lock:
                 self.stats["evictions"] += 1
 
-    def set(self, command: str, params: Dict[str, Any], result: Dict[str, Any]):
+    def set(self, command: str | list[str], params: Dict[str, Any], result: Dict[str, Any]):
         key = self._generate_key(command, params)
         self.cache.set(key, result, expire=self.ttl)
         self._enforce_entry_limit()
@@ -311,7 +333,7 @@ class TelemetryCollector:
 
     def get_system_metrics(self) -> Dict[str, Any]:
         return {
-            "cpu_percent": psutil.cpu_percent(interval=0.1),
+            "cpu_percent": psutil.cpu_percent(interval=None),
             "memory_percent": psutil.virtual_memory().percent,
             "disk_usage": psutil.disk_usage('/').percent
         }
@@ -345,7 +367,7 @@ class ProcessManager:
         with process_lock:
             active_processes[pid] = {
                 "pid": pid,
-                "command": command,
+                "command": shlex.join(command) if isinstance(command, list) else command,
                 "process": process_obj,
                 "start_time": time.time(),
                 "status": "running",
@@ -460,12 +482,13 @@ class ProcessManager:
 class EnhancedCommandExecutor:
     """Drain binary pipes to disk, retaining only fixed-size previews in memory."""
 
-    def __init__(self, command: str | list[str], timeout: int = COMMAND_TIMEOUT,
-                 max_output_bytes: Optional[int] = None):
+    def __init__(self, command: str | list[str], timeout: int | None = None,
+                 max_output_bytes: Optional[int] = None, cwd: Path | None = None):
         from bear.artifacts import DEFAULT_MAX_OUTPUT_BYTES
 
         self.command = command
-        self.timeout = timeout
+        self.timeout = command_timeout() if timeout is None else timeout
+        self.cwd = cwd
         self.max_output_bytes = (int(os.environ.get("BEAR_MAX_OUTPUT_BYTES", DEFAULT_MAX_OUTPUT_BYTES))
                                  if max_output_bytes is None else max_output_bytes)
         if type(self.max_output_bytes) is not int or self.max_output_bytes < 0:
@@ -501,6 +524,8 @@ class EnhancedCommandExecutor:
                 self.process = subprocess.Popen(
                     self.command,
                     shell=isinstance(self.command, str),
+                    cwd=self.cwd,
+                    env={key: value for key, value in os.environ.items() if key != "BEAR_API_TOKEN"},
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     start_new_session=True,
@@ -622,15 +647,17 @@ class EnhancedCommandExecutor:
                 telemetry.record_execution(success, self.end_time - self.start_time)
 
 
-def execute_command(command: str | list[str], use_cache: bool = True, timeout: int = COMMAND_TIMEOUT,
+def execute_command(command: str | list[str], use_cache: bool = True, timeout: int | None = None,
                     cache_params: Optional[Dict[str, Any]] = None,
-                    max_output_bytes: Optional[int] = None) -> Dict[str, Any]:
+                    max_output_bytes: Optional[int] = None, cwd: Path | None = None) -> Dict[str, Any]:
     """Run shell strings or shell-free argv lists, caching only successful captures."""
     check_task_cancelled()
-    executor = EnhancedCommandExecutor(command, timeout, max_output_bytes=max_output_bytes)
+    executor = EnhancedCommandExecutor(command, timeout, max_output_bytes=max_output_bytes, cwd=cwd)
     # Exclude persisted pre-artifact results and results made with different limits.
     cache_params = {**(cache_params or {}), "_bounded_output_version": 1,
-                    "_timeout": timeout, "_max_output_bytes": executor.max_output_bytes}
+                    "_timeout": executor.timeout, "_max_output_bytes": executor.max_output_bytes}
+    if cwd is not None:
+        cache_params["_cwd"] = str(cwd)
     if use_cache:
         cached_result = cache.get(command, cache_params)
         if cached_result:
@@ -748,73 +775,6 @@ def submit_task(operation, label: str) -> dict:
 # FILE OPERATIONS MANAGER
 # ============================================================================
 
-class FileOperationsManager:
-    """Handle file operations"""
-
-    def __init__(self, base_dir: str = "/tmp/bear_files"):
-        self.base_dir = Path(base_dir)
-        self.base_dir.mkdir(exist_ok=True)
-        self.max_file_size = 100 * 1024 * 1024
-
-    def create_file(self, filename: str, content: str, binary: bool = False) -> Dict[str, Any]:
-        try:
-            file_path = self.base_dir / filename
-            file_path.parent.mkdir(parents=True, exist_ok=True)
-            if len(content.encode()) > self.max_file_size:
-                return {"success": False, "error": f"File size exceeds {self.max_file_size} bytes"}
-            mode = "wb" if binary else "w"
-            with open(file_path, mode) as f:
-                if binary:
-                    f.write(content.encode() if isinstance(content, str) else content)
-                else:
-                    f.write(content)
-            return {"success": True, "path": str(file_path), "size": len(content)}
-        except Exception as e:
-            return {"success": False, "error": str(e)}
-
-    def modify_file(self, filename: str, content: str, append: bool = False) -> Dict[str, Any]:
-        try:
-            file_path = self.base_dir / filename
-            if not file_path.exists():
-                return {"success": False, "error": "File does not exist"}
-            mode = "a" if append else "w"
-            with open(file_path, mode) as f:
-                f.write(content)
-            return {"success": True, "path": str(file_path)}
-        except Exception as e:
-            return {"success": False, "error": str(e)}
-
-    def delete_file(self, filename: str) -> Dict[str, Any]:
-        try:
-            file_path = self.base_dir / filename
-            if not file_path.exists():
-                return {"success": False, "error": "File does not exist"}
-            if file_path.is_dir():
-                shutil.rmtree(file_path)
-            else:
-                file_path.unlink()
-            return {"success": True}
-        except Exception as e:
-            return {"success": False, "error": str(e)}
-
-    def list_files(self, directory: str = ".") -> Dict[str, Any]:
-        try:
-            dir_path = self.base_dir / directory
-            if not dir_path.exists():
-                return {"success": False, "error": "Directory does not exist"}
-            files = []
-            for item in dir_path.iterdir():
-                files.append({
-                    "name": item.name,
-                    "type": "directory" if item.is_dir() else "file",
-                    "size": item.stat().st_size if item.is_file() else 0,
-                    "modified": datetime.fromtimestamp(item.stat().st_mtime).isoformat()
-                })
-            return {"success": True, "files": files}
-        except Exception as e:
-            return {"success": False, "error": str(e)}
-
-
 file_manager = FileOperationsManager()
 
 
@@ -826,8 +786,7 @@ class PythonEnvironmentManager:
     """Manage Python virtual environments"""
 
     def __init__(self, base_dir: str = "/tmp/bear_envs"):
-        self.base_dir = Path(base_dir)
-        self.base_dir.mkdir(exist_ok=True)
+        self.base_dir = private_directory(base_dir)
         self.lock = threading.Lock()
 
     def create_venv(self, env_name: str) -> Path:
@@ -835,6 +794,8 @@ class PythonEnvironmentManager:
             raise ValueError("env_name must be a single directory name")
         env_path = self.base_dir / env_name
         with self.lock:
+            if env_path.is_symlink() or (env_path / "bin").is_symlink() or (env_path / "pyvenv.cfg").is_symlink():
+                raise ValueError("Environment directories and configuration must not be symbolic links")
             if not (env_path / "pyvenv.cfg").is_file():
                 venv.create(env_path, with_pip=True)
         return env_path
@@ -845,7 +806,7 @@ class PythonEnvironmentManager:
         return execute_command([str(pip_path), "install", "--", package], use_cache=False)
 
     def execute_script(self, env_name: str, script: str, filename: str = "",
-                       timeout: int = COMMAND_TIMEOUT) -> Dict[str, Any]:
+                       timeout: int | None = None) -> Dict[str, Any]:
         env_path = self.create_venv(env_name)
         python_path = env_path / "bin" / "python"
         if filename and (Path(filename).name != filename or filename in (".", "..")):
@@ -883,7 +844,7 @@ def find_ghidra_headless():
     ]
 
     for path in possible_paths:
-        if path and os.path.exists(path):
+        if path and os.path.isfile(path) and os.access(path, os.X_OK):
             return path
 
     # Try to find it dynamically
@@ -897,9 +858,9 @@ def find_ghidra_headless():
         "/opt/ghidra/*/*/support/analyzeHeadless",
     ]
     for pattern in patterns:
-        matches = glob.glob(pattern)
-        if matches:
-            return matches[0]
+        for match in glob.glob(pattern):
+            if os.path.isfile(match) and os.access(match, os.X_OK):
+                return match
 
     return None
 
@@ -908,39 +869,32 @@ def find_ghidra_headless():
 # API ROUTES - HEALTH & SYSTEM
 # ============================================================================
 
+TOOL_EXECUTABLES = {
+    "gdb": ("gdb",), "radare2": ("r2", "radare2"), "binwalk": ("binwalk",),
+    "ropgadget": ("ROPgadget", "ropgadget"), "checksec": ("checksec",),
+    "objdump": ("objdump",), "one-gadget": ("one_gadget", "one-gadget"),
+    "ropper": ("ropper",), "pwninit": ("pwninit",), "xxd": ("xxd",),
+    "readelf": ("readelf",), "hexdump": ("hexdump",),
+}
+
+
 @app.get("/health")
-def health_check():
-    """Health check endpoint"""
-    logger.debug("Performing health check...")
-
-    binary_tools = [
-        "gdb", "radare2", "binwalk", "ropgadget", "checksec", "objdump",
-        "one-gadget", "ropper", "pwninit", "strings",
-        "xxd", "readelf", "hexdump"
-    ]
-
-    tools_status = {}
-    for tool in binary_tools:
-        logger.debug(f"Checking tool: {tool}")
-        try:
-            result = execute_command(f"which {tool}", use_cache=True)
-            tools_status[tool] = result["success"]
-        except:
-            tools_status[tool] = False
-
-    # Check Ghidra separately using find_ghidra_headless
-    logger.debug("Checking tool: ghidra")
-    tools_status["ghidra"] = find_ghidra_headless() is not None
-
-    available_count = sum(1 for available in tools_status.values() if available)
+def health_check(verbose: bool = False):
+    """Report installed tools without executing commands or affecting the cache."""
+    resolved = {tool: next((name for name in candidates if shutil.which(name)), None)
+                for tool, candidates in TOOL_EXECUTABLES.items()}
+    resolved["strings"] = "native"
+    resolved["ghidra"] = "analyzeHeadless" if find_ghidra_headless() else None
+    tools_status = {name: executable is not None for name, executable in resolved.items()}
 
     return {
         "status": "healthy",
         "message": "BEAR - Binary Exploitation & Automated Reversing Server is operational",
         "version": VERSION,
         "tools_status": tools_status,
-        "total_tools_available": available_count,
-        "total_tools_count": len(binary_tools),
+        "total_tools_available": sum(tools_status.values()),
+        "total_tools_count": len(tools_status),
+        **({"tools_detail": resolved} if verbose else {}),
         "cache_stats": cache.get_stats(),
         "telemetry": telemetry.get_stats(),
         "uptime": time.time() - telemetry.stats["start_time"]
@@ -1131,118 +1085,65 @@ def execute_script(params: PythonExecuteRequest):
 # BINARY ANALYSIS TOOLS - CORE
 # ============================================================================
 
+def _arguments(value: str) -> list[str]:
+    """Preserve quoted argument boundaries without evaluating shell syntax."""
+    if "\0" in value:
+        raise ValueError("Arguments cannot contain NUL")
+    return shlex.split(value)
+
+
+def _operand(path: str) -> str:
+    """Disambiguate relative filenames for CLIs without an option terminator."""
+    return f"./{path}" if path.startswith("-") else path
+
+
 @app.post("/api/tools/gdb")
 def gdb(params: GdbRequest):
     """Execute GDB for binary analysis and debugging"""
-    params = params.model_dump()
-    temp_script = None
-    command = f"gdb {params['binary']}"
-    if params.get("script_file"):
-        command += f" -x {params['script_file']}"
-    if params.get("commands"):
-        temp_script = "/tmp/gdb_commands.txt"
-        with open(temp_script, "w") as f:
-            f.write(params["commands"])
-        command += f" -x {temp_script}"
-    if params.get("additional_args"):
-        command += f" {params['additional_args']}"
-    command += " -batch"
-    result = execute_command(command, cache_params=params)
-    cleanup_temp_file(temp_script)
-    return result
+    argv = ["gdb", _operand(params.binary)]
+    if params.script_file:
+        argv.extend(["-x", params.script_file])
+    options = [*_arguments(params.additional_args), "-batch"]
+    if params.commands:
+        with temporary_script(params.commands) as script:
+            return execute_command([*argv, "-x", script, *options], use_cache=False)
+    return execute_command([*argv, *options], cache_params=params.model_dump())
+
+
+def _gdb_with_init(params: GdbEnhancedRequest, init: str):
+    if not params.binary and not params.attach_pid and not params.core_file:
+        raise ValueError("Binary, PID, or core file is required")
+    argv = ["gdb", "-q"]
+    argv.extend(_operand(path) for path in (params.binary, params.core_file) if path)
+    if params.attach_pid:
+        argv.extend(["-p", str(params.attach_pid)])
+    options = _arguments(params.additional_args)
+    if params.commands:
+        with temporary_script(f"{init}\n{params.commands}\nquit") as script:
+            return execute_command([*argv, "-x", script, *options], use_cache=False)
+    return execute_command([*argv, "-ex", init, "-ex", "quit", *options], cache_params=params.model_dump())
 
 
 @app.post("/api/tools/gdb-peda")
 def gdb_peda(params: GdbEnhancedRequest):
     """Execute GDB with PEDA for enhanced debugging"""
-    params = params.model_dump()
-    binary = params.get("binary", "")
-    attach_pid = params.get("attach_pid", 0)
-    core_file = params.get("core_file", "")
-    if not binary and not attach_pid and not core_file:
-        raise ValueError("Binary, PID, or core file is required")
-
-    temp_script = None
-    command = "gdb -q"
-    if binary:
-        command += f" {binary}"
-    if core_file:
-        command += f" {core_file}"
-    if attach_pid:
-        command += f" -p {attach_pid}"
-
-    if params.get("commands"):
-        temp_script = "/tmp/gdb_peda_commands.txt"
-        peda_commands = f"source ~/peda/peda.py\n{params['commands']}\nquit"
-        with open(temp_script, "w") as f:
-            f.write(peda_commands)
-        command += f" -x {temp_script}"
-    else:
-        command += " -ex 'source ~/peda/peda.py' -ex 'quit'"
-
-    if params.get("additional_args"):
-        command += f" {params['additional_args']}"
-
-    result = execute_command(command, cache_params=params)
-    cleanup_temp_file(temp_script)
-    return result
+    return _gdb_with_init(params, "source ~/peda/peda.py")
 
 
 @app.post("/api/tools/gdb-gef")
 def gdb_gef(params: GdbEnhancedRequest):
     """Execute GDB with GEF for exploit development"""
-    params = params.model_dump()
-    binary = params.get("binary", "")
-    attach_pid = params.get("attach_pid", 0)
-    core_file = params.get("core_file", "")
-    if not binary and not attach_pid and not core_file:
-        raise ValueError("Binary, PID, or core file is required")
-
-    temp_script = None
-    command = "gdb -q"
-    if binary:
-        command += f" {binary}"
-    if core_file:
-        command += f" {core_file}"
-    if attach_pid:
-        command += f" -p {attach_pid}"
-
-    if params.get("commands"):
-        temp_script = "/tmp/gdb_gef_commands.txt"
-        gef_commands = f"source ~/.gdbinit-gef.py\n{params['commands']}\nquit"
-        with open(temp_script, "w") as f:
-            f.write(gef_commands)
-        command += f" -x {temp_script}"
-    else:
-        command += " -ex 'source ~/.gdbinit-gef.py' -ex 'quit'"
-
-    if params.get("additional_args"):
-        command += f" {params['additional_args']}"
-
-    result = execute_command(command, cache_params=params)
-    cleanup_temp_file(temp_script)
-    return result
+    return _gdb_with_init(params, "source ~/.gdbinit-gef.py")
 
 
 @app.post("/api/tools/radare2")
 def radare2(params: Radare2Request):
     """Execute Radare2 for binary analysis"""
-    params = params.model_dump()
-    temp_script = None
-    if params.get("commands"):
-        temp_script = "/tmp/r2_commands.txt"
-        with open(temp_script, "w") as f:
-            f.write(params["commands"])
-        command = f"r2 -i {temp_script} -q {params['binary']}"
-    else:
-        command = f"r2 -q {params['binary']}"
-
-    if params.get("additional_args"):
-        command += f" {params['additional_args']}"
-
-    result = execute_command(command, cache_params=params)
-    cleanup_temp_file(temp_script)
-    return result
+    options = ["-q", _operand(params.binary), *_arguments(params.additional_args)]
+    if params.commands:
+        with temporary_script(params.commands) as script:
+            return execute_command(["r2", "-i", script, *options], use_cache=False)
+    return execute_command(["r2", *options], cache_params=params.model_dump())
 
 
 @app.post("/api/tools/triage")
@@ -1259,8 +1160,8 @@ def triage_binary(params: TriageRequest):
 
 def build_ghidra_command(binary: str, function_name: str, script_name: str,
                          project_dir: Path, ghidra_headless: str, reuse: bool = False,
-                         extra_args: Optional[list[str]] = None) -> str:
-    """Build safely quoted argv for an already locked project."""
+                         extra_args: Optional[list[str]] = None) -> list[str]:
+    """Build argv for an already locked project."""
     from bear.ghidra import build_command
 
     return build_command(ghidra_headless, str(Path(binary).resolve()), project_dir,
@@ -1304,7 +1205,7 @@ def run_ghidra(params: Dict[str, Any], mode: str, script_name: str,
     def inspect(project: Path, reuse: bool) -> Dict[str, Any]:
         command = build_ghidra_command(analysis_binary, script_target, script_name, project,
                                        headless, reuse, extra_args)
-        result = execute_command(command, use_cache=False, timeout=params.get("timeout", 300))
+        result = execute_command(command, use_cache=False, timeout=params.get("timeout"))
         check_task_cancelled()
         if (not result.get("success") or result.get("timed_out") or result.get("cancelled")
                 or result.get("return_code", 0) != 0):
@@ -1403,8 +1304,6 @@ def ghidra_callgraph(params: GhidraCallgraphRequest):
 @app.post("/api/tools/disassemble")
 def disassemble_binary(params: DisassembleRequest):
     """Prefer Ghidra; auto falls back only when Ghidra is unavailable."""
-    import shlex
-
     if params.async_mode:
         return submit_task(lambda: disassemble_binary(params.model_copy(update={"async_mode": False})),
                            label="disassemble")
@@ -1414,7 +1313,7 @@ def disassemble_binary(params: DisassembleRequest):
         return {**result, "backend": "ghidra"}
     if not Path(params.binary).is_file():
         raise ValueError(f"Binary not found: {params.binary}")
-    result = execute_command(shlex.join(["objdump", "-M", "intel", "-d", "--", params.binary]),
+    result = execute_command(["objdump", "-M", "intel", "-d", "--", params.binary],
                              timeout=params.timeout, cache_params=params.model_dump())
     return {**result, "backend": "objdump"}
 
@@ -1422,18 +1321,16 @@ def disassemble_binary(params: DisassembleRequest):
 @app.post("/api/tools/binwalk")
 def binwalk(params: BinwalkRequest):
     """Execute Binwalk for firmware analysis"""
-    params = params.model_dump()
-    command = "binwalk"
-    if params.get("extract"):
-        command += " -e"
-    if params.get("signature"):
-        command += " -B"
-    if params.get("entropy"):
-        command += " -E"
-    if params.get("additional_args"):
-        command += f" {params['additional_args']}"
-    command += f" {params['file_path']}"
-    return execute_command(command, cache_params=params)
+    argv = ["binwalk"]
+    if params.extract:
+        argv.append("-e")
+    if params.signature:
+        argv.append("-B")
+    if params.entropy:
+        argv.append("-E")
+    argv.extend(_arguments(params.additional_args))
+    argv.append(_operand(params.file_path))
+    return execute_command(argv, cache_params=params.model_dump())
 
 
 # ============================================================================
@@ -1444,7 +1341,6 @@ def binwalk(params: BinwalkRequest):
 def checksec(params: ChecksecRequest):
     """Use native PE flags, and reserve checksec(1) for ELF."""
     from bear.analysis import detect_format, pe_metadata, skipped
-    import shlex
 
     params = params.model_dump()
     format_name = detect_format(params["binary"])
@@ -1452,7 +1348,7 @@ def checksec(params: ChecksecRequest):
         return pe_metadata(params["binary"])
     if format_name != "ELF":
         return {**skipped(f"No native security analyzer for {format_name}"), "format": format_name}
-    command = f"checksec --file={shlex.quote(params['binary'])}"
+    command = ["checksec", f"--file={params['binary']}"]
     return execute_command(command, use_cache=True, cache_params=params)
 
 
@@ -1470,81 +1366,59 @@ def strings(params: StringsRequest):
 @app.post("/api/tools/objdump")
 def objdump(params: ObjdumpRequest):
     """Analyze a binary using objdump"""
-    params = params.model_dump()
-    command = "objdump -M intel"
-    if params.get("disassemble", True):
-        command += " -d"
-    else:
-        command += " -x"
-    if params.get("section"):
-        command += f" -j {params['section']}"
-    if params.get("additional_args"):
-        command += f" {params['additional_args']}"
-    command += f" {params['binary']}"
-    return execute_command(command, cache_params=params)
+    argv = ["objdump", "-M", "intel", "-d" if params.disassemble else "-x"]
+    if params.section:
+        argv.extend(["-j", params.section])
+    argv.extend(_arguments(params.additional_args))
+    argv.extend(["--", params.binary])
+    return execute_command(argv, cache_params=params.model_dump())
 
 
 @app.post("/api/tools/readelf")
 def readelf(params: ReadelfRequest):
     """Analyze ELF file headers and structure"""
     from bear.analysis import detect_format, skipped
-    import shlex
-
-    params = params.model_dump()
-    format_name = detect_format(params["binary"])
+    format_name = detect_format(params.binary)
     if format_name != "ELF":
         return {**skipped(f"readelf is ELF-only; detected {format_name}"), "format": format_name}
-    command = "readelf"
-    if params.get("all_info"):
-        command += " -a"
+    argv = ["readelf"]
+    if params.all_info:
+        argv.append("-a")
     else:
-        if params.get("headers", True):
-            command += " -h"
-        if params.get("symbols"):
-            command += " -s"
-        if params.get("sections"):
-            command += " -S"
-    if params.get("additional_args"):
-        command += f" {params['additional_args']}"
-    command += f" -- {shlex.quote(params['binary'])}"
-    return execute_command(command, cache_params=params)
+        if params.headers:
+            argv.append("-h")
+        if params.symbols:
+            argv.append("-s")
+        if params.sections:
+            argv.append("-S")
+    argv.extend(_arguments(params.additional_args))
+    argv.extend(["--", params.binary])
+    return execute_command(argv, cache_params=params.model_dump())
 
 
 @app.post("/api/tools/xxd")
 def xxd(params: XxdRequest):
     """Create a hex dump using xxd"""
-    params = params.model_dump()
-    command = f"xxd -s {params.get('offset', '0')}"
-    if params.get("length"):
-        command += f" -l {params['length']}"
-    command += f" -c {params.get('cols', 16)}"
-    if params.get("additional_args"):
-        command += f" {params['additional_args']}"
-    command += f" {params['file_path']}"
-    return execute_command(command, cache_params=params)
+    argv = ["xxd", "-s", params.offset]
+    if params.length:
+        argv.extend(["-l", params.length])
+    argv.extend(["-c", str(params.cols), *_arguments(params.additional_args), _operand(params.file_path)])
+    return execute_command(argv, cache_params=params.model_dump())
 
 
 @app.post("/api/tools/hexdump")
 def hexdump(params: HexdumpRequest):
     """Create a hex dump using hexdump"""
-    params = params.model_dump()
-    format_type = params.get("format_type", "canonical")
-    command = "hexdump"
-    if format_type == "canonical":
-        command += " -C"
-    elif format_type == "one-byte-octal":
-        command += " -b"
-    elif format_type == "two-byte-decimal":
-        command += " -d"
-    offset = params.get("offset", "0")
-    if offset != "0":
-        command += f" -s {offset}"
-    if params.get("length"):
-        command += f" -n {params['length']}"
-    if params.get("additional_args"):
-        command += f" {params['additional_args']}"
-    command += f" {params['file_path']}"
-    return execute_command(command, cache_params=params)
+    argv = ["hexdump"]
+    formats = {"canonical": "-C", "one-byte-octal": "-b", "two-byte-decimal": "-d"}
+    if params.format_type in formats:
+        argv.append(formats[params.format_type])
+    if params.offset != "0":
+        argv.extend(["-s", params.offset])
+    if params.length:
+        argv.extend(["-n", params.length])
+    argv.extend([*_arguments(params.additional_args), _operand(params.file_path)])
+    return execute_command(argv, cache_params=params.model_dump())
 
 
 # ============================================================================
@@ -1554,52 +1428,35 @@ def hexdump(params: HexdumpRequest):
 @app.post("/api/tools/ropgadget")
 def ropgadget(params: RopgadgetRequest):
     """Search for ROP gadgets using ROPgadget"""
-    params = params.model_dump()
-    command = f"ROPgadget --binary {params['binary']}"
-    if params.get("gadget_type"):
-        command += f" --only '{params['gadget_type']}'"
-    if params.get("rop_chain"):
-        command += " --ropchain"
-    command += f" --depth {params.get('depth', 10)}"
-    if params.get("additional_args"):
-        command += f" {params['additional_args']}"
-    return execute_command(command, cache_params=params)
+    argv = ["ROPgadget", "--binary", params.binary]
+    if params.gadget_type:
+        argv.extend(["--only", params.gadget_type])
+    if params.rop_chain:
+        argv.append("--ropchain")
+    argv.extend(["--depth", str(params.depth), *_arguments(params.additional_args)])
+    return execute_command(argv, cache_params=params.model_dump())
 
 
 @app.post("/api/tools/ropper")
 def ropper(params: RopperRequest):
     """Execute ropper for ROP/JOP gadget searching"""
-    params = params.model_dump()
-    command = f"ropper --file {params['binary']}"
-    gadget_type = params.get("gadget_type", "rop")
-    if gadget_type == "rop":
-        command += " --rop"
-    elif gadget_type == "jop":
-        command += " --jop"
-    elif gadget_type == "sys":
-        command += " --sys"
-    elif gadget_type == "all":
-        command += " --all"
-    quality = params.get("quality", 1)
-    if quality > 1:
-        command += f" --quality {quality}"
-    if params.get("arch"):
-        command += f" --arch {params['arch']}"
-    if params.get("search_string"):
-        command += f" --search '{params['search_string']}'"
-    if params.get("additional_args"):
-        command += f" {params['additional_args']}"
-    return execute_command(command, cache_params=params)
+    argv = ["ropper", "--file", params.binary, f"--{params.gadget_type}"]
+    if params.quality > 1:
+        argv.extend(["--quality", str(params.quality)])
+    if params.arch:
+        argv.extend(["--arch", params.arch])
+    if params.search_string:
+        argv.extend(["--search", params.search_string])
+    argv.extend(_arguments(params.additional_args))
+    return execute_command(argv, cache_params=params.model_dump())
 
 
 @app.post("/api/tools/one-gadget")
 def one_gadget(params: OneGadgetRequest):
     """Find one-shot RCE gadgets in libc"""
-    params = params.model_dump()
-    command = f"one_gadget {params['libc_path']} --level {params.get('level', 1)}"
-    if params.get("additional_args"):
-        command += f" {params['additional_args']}"
-    return execute_command(command, cache_params=params)
+    argv = ["one_gadget", _operand(params.libc_path), "--level", str(params.level)]
+    argv.extend(_arguments(params.additional_args))
+    return execute_command(argv, cache_params=params.model_dump())
 
 
 @app.post("/api/tools/pwntools")
@@ -1614,20 +1471,15 @@ def pwntools(params: PwntoolsRequest):
     if not script_content and not target_binary:
         raise ValueError("Script content or target binary is required")
 
-    script_file = "/tmp/pwntools_exploit.py"
-
-    if script_content:
-        with open(script_file, "w") as f:
-            f.write(script_content)
-    else:
-        template = f"""#!/usr/bin/env python3
+    if not script_content:
+        script_content = f"""#!/usr/bin/env python3
 from pwn import *
 context.arch = 'amd64'
 context.os = 'linux'
 context.log_level = 'info'
 
-binary = '{target_binary}' if '{target_binary}' else None
-host = '{target_host}' if '{target_host}' else None
+binary = {target_binary!r} or None
+host = {target_host!r} or None
 port = {target_port} if {target_port} else None
 
 if binary:
@@ -1640,16 +1492,8 @@ else:
 
 p.interactive()
 """
-        with open(script_file, "w") as f:
-            f.write(template)
-
-    command = f"python3 {script_file}"
-    if params.get("additional_args"):
-        command += f" {params['additional_args']}"
-
-    result = execute_command(command, cache_params=params)
-    cleanup_temp_file(script_file)
-    return result
+    with temporary_script(script_content, ".py") as script:
+        return execute_command(["python3", script, *_arguments(params["additional_args"])], use_cache=False)
 
 
 @app.post("/api/tools/libc-database")
@@ -1665,37 +1509,26 @@ def libc_database(params: LibcDatabaseRequest):
     if action in ["dump", "download"] and not libc_id:
         raise ValueError("libc_id parameter is required for dump/download actions")
 
-    base_command = "cd /opt/libc-database 2>/dev/null || cd ~/libc-database 2>/dev/null"
-
-    if action == "find":
-        command = f"{base_command} && ./find {symbols}"
-    elif action == "dump":
-        command = f"{base_command} && ./dump {libc_id}"
-    elif action == "download":
-        command = f"{base_command} && ./download {libc_id}"
-    else:
-        raise ValueError(f"Invalid action: {action}")
-
-    if params.get("additional_args"):
-        command += f" {params['additional_args']}"
-
-    return execute_command(command, cache_params=params)
+    directory = Path("/opt/libc-database")
+    if not directory.is_dir():
+        directory = Path.home() / "libc-database"
+    operands = _arguments(symbols) if action == "find" else [libc_id]
+    argv = [f"./{action}", *operands, *_arguments(params["additional_args"])]
+    return execute_command(argv, cache_params=params, cwd=directory)
 
 
 @app.post("/api/tools/pwninit")
 def pwninit(params: PwninitRequest):
     """CTF binary exploitation setup"""
-    params = params.model_dump()
-    command = f"pwninit --bin {params['binary']}"
-    if params.get("libc"):
-        command += f" --libc {params['libc']}"
-    if params.get("ld"):
-        command += f" --ld {params['ld']}"
-    if params.get("template_type"):
-        command += f" --template-type {params['template_type']}"
-    if params.get("additional_args"):
-        command += f" {params['additional_args']}"
-    return execute_command(command, cache_params=params)
+    argv = ["pwninit", "--bin", params.binary]
+    if params.libc:
+        argv.extend(["--libc", params.libc])
+    if params.ld:
+        argv.extend(["--ld", params.ld])
+    if params.template_type:
+        argv.extend(["--template-type", params.template_type])
+    argv.extend(_arguments(params.additional_args))
+    return execute_command(argv, cache_params=params.model_dump())
 
 
 # ============================================================================
@@ -1784,10 +1617,22 @@ def main():
     parser.add_argument("--debug", action="store_true", help="Enable debug mode")
     parser.add_argument("--host", default=API_HOST, help=f"Bind address (default: {API_HOST})")
     parser.add_argument("--port", type=int, default=API_PORT, help=f"Port (default: {API_PORT})")
+    parser.add_argument("--timeout", type=int, help="Default subprocess timeout in seconds (BEAR_TIMEOUT)")
     args = parser.parse_args()
 
     debug_mode = DEBUG_MODE or args.debug
     port = args.port if args.port != API_PORT else API_PORT
+    if not is_loopback(args.host):
+        if not API_TOKEN:
+            parser.error("BEAR_API_TOKEN is required to listen outside loopback")
+        if debug_mode:
+            parser.error("--debug requires a loopback address")
+    if args.timeout is not None:
+        os.environ["BEAR_TIMEOUT"] = str(args.timeout)
+    try:
+        timeout = command_timeout()
+    except ValueError as exc:
+        parser.error(str(exc))
 
     if debug_mode:
         logger.setLevel(logging.DEBUG)
@@ -1796,9 +1641,10 @@ def main():
     logger.info(f"Debug mode: {debug_mode}")
     logger.info(f"Cache size: {CACHE_SIZE} | TTL: {CACHE_TTL}s")
     logger.info(f"Cache directory: {CACHE_DIR}")
-    logger.info(f"Command timeout: {COMMAND_TIMEOUT}s")
+    logger.info(f"Command timeout: {timeout}s")
 
-    uvicorn.run("bear.server:app", host=args.host, port=port, reload=debug_mode, log_level="debug" if debug_mode else "info")
+    uvicorn.run("bear.server:app", host=args.host, port=port, reload=debug_mode,
+                proxy_headers=False, log_level="debug" if debug_mode else "info")
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 [project]
 name = "bear"
-version = "1.4.0"
+version = "1.5.0"
+license = "MIT"
 description = "Binary Exploitation & Automated Reversing MCP server"
 readme = "README.md"
 requires-python = ">=3.10,<3.14"

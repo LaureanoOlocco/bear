@@ -417,7 +417,8 @@ def test_router_models_and_listing(pe_path):
 def test_server_pe_checksec_and_readelf_never_run_elf_commands(pe_path):
     from bear.server import app
 
-    with TestClient(app) as client, patch("bear.server.execute_command", side_effect=AssertionError("ELF tool")):
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000)) as client, \
+            patch("bear.server.execute_command", side_effect=AssertionError("ELF tool")):
         result = client.post("/api/tools/checksec", json={"binary": str(pe_path)})
         assert result.status_code == 200
         assert result.json()["format"] == "PE"
@@ -466,7 +467,7 @@ def resource_api(tmp_path, monkeypatch):
         previous_executor = server.task_executor
     task_ids = []
     # Do not enter the global lifespan: its shutdown cancels unrelated tasks.
-    client = TestClient(server.app)
+    client = TestClient(server.app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000))
     try:
         yield client, task_ids
     finally:

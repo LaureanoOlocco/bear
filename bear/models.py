@@ -5,6 +5,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from bear.config import command_timeout
+
 
 class BearBaseModel(BaseModel):
     """Base model that preserves BEAR's permissive request behavior."""
@@ -15,7 +17,7 @@ class BearBaseModel(BaseModel):
 class GenericCommandRequest(BearBaseModel):
     command: str = Field(min_length=1)
     use_cache: bool = True
-    timeout: int = Field(default=300, ge=1, le=86400)
+    timeout: int = Field(default_factory=command_timeout, ge=1, le=86400)
     async_mode: bool = False
 
 
@@ -51,7 +53,7 @@ class PythonExecuteRequest(BearBaseModel):
     script: str = Field(min_length=1)
     env_name: str = "default"
     filename: str = ""
-    timeout: int = Field(default=300, ge=1, le=86400)
+    timeout: int = Field(default_factory=command_timeout, ge=1, le=86400)
     async_mode: bool = False
 
 
@@ -174,13 +176,13 @@ class TriageRequest(BearBaseModel):
 class GhidraRequest(BearBaseModel):
     binary: str = Field(min_length=1)
     function: str = "all"
-    timeout: int = Field(default=300, ge=1)
+    timeout: int = Field(default_factory=command_timeout, ge=1)
     async_mode: bool = False
 
 
 class GhidraFunctionsRequest(BearBaseModel):
     binary: str = Field(min_length=1)
-    timeout: int = Field(default=300, ge=1)
+    timeout: int = Field(default_factory=command_timeout, ge=1)
     async_mode: bool = False
 
 
@@ -189,7 +191,7 @@ class GhidraXrefsRequest(BearBaseModel):
     target: str = Field(min_length=1)
     direction: Literal["to", "from", "both"] = "both"
     target_type: Literal["auto", "function", "address", "string", "symbol"] = "auto"
-    timeout: int = Field(default=300, ge=1)
+    timeout: int = Field(default_factory=command_timeout, ge=1)
     async_mode: bool = False
 
 
@@ -198,7 +200,7 @@ class GhidraCallgraphRequest(BearBaseModel):
     function: str = "all"
     direction: Literal["out", "in", "both"] = "out"
     depth: int = Field(default=2, ge=1, le=10)
-    timeout: int = Field(default=300, ge=1)
+    timeout: int = Field(default_factory=command_timeout, ge=1)
     async_mode: bool = False
 
 

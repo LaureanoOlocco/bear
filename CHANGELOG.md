@@ -2,6 +2,20 @@
 
 All notable changes to BEAR will be documented in this file.
 
+## [1.5.0] - 2026-12-21
+
+- Added optional `BEAR_API_TOKEN` authentication for all routes and the MCP
+  client. Non-loopback listeners require authentication and reject debug mode.
+- Restricted file operations to relative paths inside BEAR's file directory
+  and protected temporary scripts against concurrent access and symlink reuse.
+- Switched tool wrappers to argument lists. The generic command endpoint retains
+  shell semantics. Tool results may now expose `command` as an argument list.
+- Made `/health` discover executable aliases and native strings without running
+  commands. Fixed the total count to include Ghidra.
+- Added MCP annotations for all tools and separated the backend process
+  timeout (`BEAR_TIMEOUT` or `bear-server --timeout`) from `bear-mcp --timeout`.
+- Added the MIT license and upstream attribution.
+
 ## [1.4.0] - 2026-06-06
 
 ### Added

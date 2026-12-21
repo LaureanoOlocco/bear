@@ -27,13 +27,16 @@ import sys
 import argparse
 import logging
 from typing import Dict, Any, Literal, Optional
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 import requests
 import time
 from urllib3.exceptions import ConnectTimeoutError, MaxRetryError
 
 from fastmcp import FastMCP
+from mcp.types import ToolAnnotations
 
+from bear import __version__ as VERSION
+from bear.config import api_token, local_authority
 from bear.ui import ColoredFormatter
 
 # Setup logging
@@ -54,25 +57,49 @@ for handler in logging.getLogger().handlers:
 logger = logging.getLogger(__name__)
 
 # Default configuration
-VERSION = "1.4.0"
 DEFAULT_BEAR_SERVER = "http://127.0.0.1:8888"
 DEFAULT_REQUEST_TIMEOUT = 300
 MAX_RETRIES = 3
 CONNECT_TIMEOUT = 3
 RETRY_BACKOFF = 0.1
 
+# Describe the broadest effect allowed, including optional writes, async
+# submissions and arbitrary external-tool options.
+READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
+LOCAL_OUTPUT = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False)
+LOCAL_CHANGE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False)
+IDEMPOTENT_CHANGE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False)
+UNRESTRICTED = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=True)
+
+
 class BearClient:
     """Lazy API client: backend outages never prevent MCP tool registration."""
 
     def __init__(self, server_url: str, timeout: int = DEFAULT_REQUEST_TIMEOUT):
         self.server_url = server_url.rstrip("/")
+        if timeout <= 0:
+            raise ValueError("HTTP timeout must be positive")
         self.timeout = timeout
+        token = api_token()
+        url = urlsplit(self.server_url)
+        if not url.hostname or url.username is not None or url.scheme not in ("http", "https"):
+            raise ValueError("Expected an HTTP(S) server URL without embedded credentials")
+        if token and url.scheme == "http" and not local_authority(url.netloc):
+            raise ValueError("Sending BEAR_API_TOKEN outside loopback requires HTTPS")
         self.session = requests.Session()
+        if local_authority(url.netloc):
+            # Never forward local API traffic or credentials via a system proxy.
+            self.session.trust_env = False
+        if token:
+            self.session.headers["Authorization"] = f"Bearer {token}"
 
     def safe_get(self, endpoint: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         return self._request("GET", endpoint, params=params or {})
 
     def safe_post(self, endpoint: str, json_data: Dict[str, Any]) -> Dict[str, Any]:
+        # Only send an explicit override. The backend owns the process timeout.
+        if "timeout" in json_data and json_data["timeout"] is None:
+            json_data = {key: value for key, value in json_data.items() if key != "timeout"}
         return self._request("POST", endpoint, json=json_data)
 
     def safe_delete(self, endpoint: str) -> Dict[str, Any]:
@@ -121,8 +148,11 @@ class BearClient:
                     time.sleep(RETRY_BACKOFF * 2 ** attempt)
                     continue
 
-                outcome_unknown = method != "GET" and not not_sent
+                access_denied = status_code in (401, 403)
+                outcome_unknown = method != "GET" and not not_sent and not access_denied
                 hint = (
+                    "Check BEAR_API_TOKEN and the server's local access policy."
+                    if access_denied else
                     "The backend may have executed this operation. It was not replayed after "
                     "this failure; check task/process status before submitting it again."
                     if outcome_unknown else
@@ -150,7 +180,7 @@ class BearClient:
                 return result
 
     def execute_command(self, command: str, use_cache: bool = True,
-                        async_mode: bool = False, timeout: int = 300) -> Dict[str, Any]:
+                        async_mode: bool = False, timeout: int | None = None) -> Dict[str, Any]:
         return self.safe_post("api/command", {
             "command": command, "use_cache": use_cache,
             "async_mode": async_mode, "timeout": timeout,
@@ -169,7 +199,7 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
     # CORE BINARY ANALYSIS TOOLS
     # ============================================================================
 
-    @mcp.tool()
+    @mcp.tool(annotations=UNRESTRICTED)
     def gdb_analyze(binary: str, commands: str = "", script_file: str = "", additional_args: str = "") -> Dict[str, Any]:
         """
         Execute GDB for binary analysis and debugging.
@@ -197,7 +227,7 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
             logger.error(f"GDB analysis failed for {binary}")
         return result
 
-    @mcp.tool()
+    @mcp.tool(annotations=UNRESTRICTED)
     def gdb_peda_debug(binary: str = "", commands: str = "", attach_pid: int = 0,
                       core_file: str = "", additional_args: str = "") -> Dict[str, Any]:
         """
@@ -228,7 +258,7 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
             logger.error(f"GDB-PEDA analysis failed")
         return result
 
-    @mcp.tool()
+    @mcp.tool(annotations=UNRESTRICTED)
     def gdb_gef_debug(binary: str = "", commands: str = "", attach_pid: int = 0,
                      core_file: str = "", additional_args: str = "") -> Dict[str, Any]:
         """
@@ -259,7 +289,7 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
             logger.error(f"GDB-GEF analysis failed")
         return result
 
-    @mcp.tool()
+    @mcp.tool(annotations=UNRESTRICTED)
     def radare2_analyze(binary: str, commands: str = "", additional_args: str = "") -> Dict[str, Any]:
         """
         Execute Radare2 for binary analysis and reverse engineering.
@@ -285,7 +315,7 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
             logger.error(f"Radare2 analysis failed for {binary}")
         return result
 
-    @mcp.tool()
+    @mcp.tool(annotations=LOCAL_OUTPUT)
     def triage_binary(binary: str, strings_limit: int = 40, use_cache: bool = True,
                       full_scan: bool = False, compute_hash: bool = False,
                       offset: int = 0, length: Optional[int] = None,
@@ -329,8 +359,8 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
             logger.error(f"Binary triage failed for {binary}")
         return result
 
-    @mcp.tool()
-    def ghidra_decompile(binary: str, function: str = "all", timeout: int = 300,
+    @mcp.tool(annotations=LOCAL_OUTPUT)
+    def ghidra_decompile(binary: str, function: str = "all", timeout: int | None = None,
                          async_mode: bool = False) -> Dict[str, Any]:
         """
         Decompile a binary using Ghidra and return C-like pseudocode.
@@ -341,7 +371,7 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
                       - "all" to decompile all functions
                       - function name (e.g., "main", "vulnerable_func")
                       - address (e.g., "0x401000")
-            timeout: Analysis timeout in seconds (default 300)
+            timeout: Analysis timeout in seconds (defaults to the server setting)
             async_mode: If True, submit as background task and return task_id immediately.
                         Use get_task_status(task_id) to poll for results.
 
@@ -365,8 +395,8 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
             logger.error(f"Ghidra decompilation failed for {binary}")
         return result
 
-    @mcp.tool()
-    def ghidra_disassemble(binary: str, function: str = "all", timeout: int = 300,
+    @mcp.tool(annotations=LOCAL_OUTPUT)
+    def ghidra_disassemble(binary: str, function: str = "all", timeout: int | None = None,
                            async_mode: bool = False) -> Dict[str, Any]:
         """
         Disassemble a binary using Ghidra and return structured instructions.
@@ -374,7 +404,7 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
         Args:
             binary: Path to the binary file to disassemble
             function: Function to disassemble, address, or "all"
-            timeout: Analysis timeout in seconds (default 300)
+            timeout: Analysis timeout in seconds (defaults to the server setting)
             async_mode: If True, submit as background task and return task_id immediately.
 
         Returns:
@@ -397,8 +427,8 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
             logger.error(f"Ghidra disassembly failed for {binary}")
         return result
 
-    @mcp.tool()
-    def ghidra_functions(binary: str, timeout: int = 300, async_mode: bool = False) -> Dict[str, Any]:
+    @mcp.tool(annotations=LOCAL_OUTPUT)
+    def ghidra_functions(binary: str, timeout: int | None = None, async_mode: bool = False) -> Dict[str, Any]:
         """
         List functions discovered by Ghidra with addresses, signatures, namespaces, and sizes.
 
@@ -419,9 +449,9 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
             logger.error(f"Ghidra function listing failed for {binary}")
         return result
 
-    @mcp.tool()
+    @mcp.tool(annotations=LOCAL_OUTPUT)
     def ghidra_xrefs(binary: str, target: str, direction: str = "both",
-                     target_type: str = "auto", timeout: int = 300,
+                     target_type: str = "auto", timeout: int | None = None,
                      async_mode: bool = False) -> Dict[str, Any]:
         """
         Find Ghidra cross-references to/from a function, symbol, string, or address.
@@ -453,9 +483,9 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
             logger.error(f"Ghidra xrefs failed for {target}")
         return result
 
-    @mcp.tool()
+    @mcp.tool(annotations=LOCAL_OUTPUT)
     def ghidra_callgraph(binary: str, function: str = "all", direction: str = "out",
-                         depth: int = 2, timeout: int = 300,
+                         depth: int = 2, timeout: int | None = None,
                          async_mode: bool = False) -> Dict[str, Any]:
         """
         Build a Ghidra call graph for all functions or a selected root function/address.
@@ -487,7 +517,7 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
             logger.error(f"Ghidra callgraph failed for {binary}")
         return result
 
-    @mcp.tool()
+    @mcp.tool(annotations=UNRESTRICTED)
     def binwalk_analyze(file_path: str, extract: bool = False, additional_args: str = "") -> Dict[str, Any]:
         """
         Execute Binwalk for firmware and file analysis.
@@ -517,7 +547,7 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
     # BINARY INSPECTION TOOLS
     # ============================================================================
 
-    @mcp.tool()
+    @mcp.tool(annotations=READ_ONLY)
     def checksec_analyze(binary: str) -> Dict[str, Any]:
         """
         Check security features of a binary (RELRO, Stack Canary, NX, PIE, etc.).
@@ -537,7 +567,7 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
             logger.error(f"Checksec analysis failed for {binary}")
         return result
 
-    @mcp.tool()
+    @mcp.tool(annotations=LOCAL_OUTPUT)
     def strings_extract(file_path: str, min_len: int = 4, encoding: str = "", additional_args: str = "",
                         offset: int = 0, max_scan_bytes: int = 16777216, full_scan: bool = False,
                         length: Optional[int] = None, max_strings: int = 1000,
@@ -582,7 +612,7 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
             logger.error(f"Strings extraction failed for {file_path}")
         return result
 
-    @mcp.tool()
+    @mcp.tool(annotations=UNRESTRICTED)
     def objdump_analyze(binary: str, disassemble: bool = True, section: str = "",
                        additional_args: str = "") -> Dict[str, Any]:
         """
@@ -614,9 +644,9 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
             logger.error(f"Objdump analysis failed for {binary}")
         return result
 
-    @mcp.tool()
+    @mcp.tool(annotations=LOCAL_OUTPUT)
     def disassemble_binary(binary: str, function: str = "all", backend: str = "auto",
-                           timeout: int = 300, async_mode: bool = False) -> Dict[str, Any]:
+                           timeout: int | None = None, async_mode: bool = False) -> Dict[str, Any]:
         """
         Disassemble a binary, preferring Ghidra. Use objdump only when explicitly
         requested or when Ghidra is unavailable, not after an analysis failure.
@@ -640,7 +670,7 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
             "timeout": timeout, "async_mode": async_mode,
         })
 
-    @mcp.tool()
+    @mcp.tool(annotations=UNRESTRICTED)
     def readelf_analyze(binary: str, headers: bool = True, symbols: bool = False,
                        sections: bool = False, all_info: bool = False,
                        additional_args: str = "") -> Dict[str, Any]:
@@ -674,7 +704,7 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
             logger.error(f"Readelf analysis failed for {binary}")
         return result
 
-    @mcp.tool()
+    @mcp.tool(annotations=LOCAL_CHANGE)
     def xxd_hexdump(file_path: str, offset: str = "0", length: str = "",
                    cols: int = 16, additional_args: str = "") -> Dict[str, Any]:
         """
@@ -705,7 +735,7 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
             logger.error(f"XXD hex dump failed for {file_path}")
         return result
 
-    @mcp.tool()
+    @mcp.tool(annotations=READ_ONLY)
     def hexdump_analyze(file_path: str, format_type: str = "canonical",
                        offset: str = "0", length: str = "",
                        additional_args: str = "") -> Dict[str, Any]:
@@ -741,7 +771,7 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
     # EXPLOIT DEVELOPMENT TOOLS
     # ============================================================================
 
-    @mcp.tool()
+    @mcp.tool(annotations=UNRESTRICTED)
     def ropgadget_search(binary: str, gadget_type: str = "", rop_chain: bool = False,
                         depth: int = 10, additional_args: str = "") -> Dict[str, Any]:
         """
@@ -772,7 +802,7 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
             logger.error(f"ROPgadget search failed for {binary}")
         return result
 
-    @mcp.tool()
+    @mcp.tool(annotations=UNRESTRICTED)
     def ropper_gadget_search(binary: str, gadget_type: str = "rop", quality: int = 1,
                             arch: str = "", search_string: str = "",
                             additional_args: str = "") -> Dict[str, Any]:
@@ -806,7 +836,7 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
             logger.error(f"Ropper analysis failed")
         return result
 
-    @mcp.tool()
+    @mcp.tool(annotations=UNRESTRICTED)
     def one_gadget_search(libc_path: str, level: int = 1, additional_args: str = "") -> Dict[str, Any]:
         """
         Execute one_gadget to find one-shot RCE gadgets in libc.
@@ -832,7 +862,7 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
             logger.error(f"one_gadget analysis failed")
         return result
 
-    @mcp.tool()
+    @mcp.tool(annotations=UNRESTRICTED)
     def pwntools_exploit(script_content: str = "", target_binary: str = "",
                         target_host: str = "", target_port: int = 0,
                         exploit_type: str = "local", additional_args: str = "") -> Dict[str, Any]:
@@ -866,7 +896,7 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
             logger.error(f"Pwntools exploit failed")
         return result
 
-    @mcp.tool()
+    @mcp.tool(annotations=UNRESTRICTED)
     def libc_database_lookup(action: str = "find", symbols: str = "",
                             libc_id: str = "", additional_args: str = "") -> Dict[str, Any]:
         """
@@ -895,7 +925,7 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
             logger.error(f"libc-database {action} failed")
         return result
 
-    @mcp.tool()
+    @mcp.tool(annotations=UNRESTRICTED)
     def pwninit_setup(binary: str, libc: str = "", ld: str = "",
                      template_type: str = "python", additional_args: str = "") -> Dict[str, Any]:
         """
@@ -926,7 +956,7 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
             logger.error(f"pwninit setup failed")
         return result
 
-    @mcp.tool()
+    @mcp.tool(annotations=LOCAL_CHANGE)
     def generate_payload(payload_type: str = "buffer", size: int = 1024,
                         pattern: str = "A", filename: str = "") -> Dict[str, Any]:
         """
@@ -961,7 +991,7 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
     # FILE OPERATIONS
     # ============================================================================
 
-    @mcp.tool()
+    @mcp.tool(annotations=READ_ONLY)
     def pe_resources(binary: Optional[str] = None, resource_type: int | str | None = None,
                      resource_id: int | str | None = None, language: int | str | None = None,
                      offset: int = 0, limit: int = 100, artifact_id: Optional[str] = None) -> Dict[str, Any]:
@@ -985,7 +1015,7 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
             "resource_id": resource_id, "language": language, "offset": offset, "limit": limit,
         })
 
-    @mcp.tool()
+    @mcp.tool(annotations=LOCAL_OUTPUT)
     def pe_resources_extract(resource_id: int | str, binary: Optional[str] = None,
                              resource_type: int | str = 10, language: int | str | None = None,
                              max_bytes: int = 67108864, artifact_id: Optional[str] = None) -> Dict[str, Any]:
@@ -1008,7 +1038,7 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
             "resource_id": resource_id, "language": language, "max_bytes": max_bytes,
         })
 
-    @mcp.tool()
+    @mcp.tool(annotations=LOCAL_OUTPUT)
     def pe_resources_batch(operation: Literal["sha256", "extract"], binary: Optional[str] = None,
                            resource_type: int | str | None = None, resource_id: int | str | None = None,
                            language: int | str | None = None, offset: int = 0, limit: int = 100,
@@ -1045,7 +1075,7 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
             "result_offset": result_offset, "result_limit": result_limit,
         })
 
-    @mcp.tool()
+    @mcp.tool(annotations=READ_ONLY)
     def read_artifact(artifact_id: str, offset: int = 0, limit: int = 8192) -> Dict[str, Any]:
         """
         Read one bounded base64 page of a stored large tool output.
@@ -1067,15 +1097,15 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
             f"api/artifacts/{quote(artifact_id, safe='')}", {"offset": offset, "limit": limit},
         )
 
-    @mcp.tool()
+    @mcp.tool(annotations=IDEMPOTENT_CHANGE)
     def create_file(filename: str, content: str, binary: bool = False) -> Dict[str, Any]:
         """
         Create a file with specified content.
 
         Args:
-            filename: Name of the file to create
+            filename: Relative path in the BEAR file directory
             content: Content to write to the file
-            binary: Whether the content is binary data (base64 encoded)
+            binary: Write the UTF-8 bytes of content as supplied
 
         Returns:
             File creation results
@@ -1093,13 +1123,13 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
             logger.error(f"Failed to create file: {filename}")
         return result
 
-    @mcp.tool()
+    @mcp.tool(annotations=LOCAL_CHANGE)
     def modify_file(filename: str, content: str, append: bool = False) -> Dict[str, Any]:
         """
         Modify an existing file.
 
         Args:
-            filename: Name of the file to modify
+            filename: Relative path in the BEAR file directory
             content: Content to write or append
             append: Whether to append to the file (True) or overwrite (False)
 
@@ -1119,13 +1149,13 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
             logger.error(f"Failed to modify file: {filename}")
         return result
 
-    @mcp.tool()
+    @mcp.tool(annotations=IDEMPOTENT_CHANGE)
     def delete_file(filename: str) -> Dict[str, Any]:
         """
         Delete a file or directory.
 
         Args:
-            filename: Name of the file or directory to delete
+            filename: Relative path in the BEAR file directory; the root is protected
 
         Returns:
             File deletion results
@@ -1139,13 +1169,13 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
             logger.error(f"Failed to delete file: {filename}")
         return result
 
-    @mcp.tool()
+    @mcp.tool(annotations=READ_ONLY)
     def list_files(directory: str = ".") -> Dict[str, Any]:
         """
         List files in a directory.
 
         Args:
-            directory: Directory to list
+            directory: Relative directory to list; "." lists the BEAR file directory
 
         Returns:
             Directory listing results
@@ -1163,7 +1193,7 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
     # PYTHON ENVIRONMENT MANAGEMENT
     # ============================================================================
 
-    @mcp.tool()
+    @mcp.tool(annotations=UNRESTRICTED)
     def install_python_package(package: str, env_name: str = "default") -> Dict[str, Any]:
         """
         Install a Python package in a virtual environment.
@@ -1187,9 +1217,9 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
             logger.error(f"Failed to install package {package}")
         return result
 
-    @mcp.tool()
+    @mcp.tool(annotations=UNRESTRICTED)
     def execute_python_script(script: str, env_name: str = "default", filename: str = "",
-                              async_mode: bool = False, timeout: int = 300) -> Dict[str, Any]:
+                              async_mode: bool = False, timeout: int | None = None) -> Dict[str, Any]:
         """
         Execute a Python script in a virtual environment.
 
@@ -1224,7 +1254,7 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
     # SYSTEM MONITORING & UTILITIES
     # ============================================================================
 
-    @mcp.tool()
+    @mcp.tool(annotations=READ_ONLY)
     def server_health() -> Dict[str, Any]:
         """
         Check the health status of the BEAR server.
@@ -1240,7 +1270,7 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
             logger.warning(f"Server health check returned: {result.get('status', 'unknown')}")
         return result
 
-    @mcp.tool()
+    @mcp.tool(annotations=READ_ONLY)
     def get_cache_stats() -> Dict[str, Any]:
         """
         Get cache statistics from the server.
@@ -1254,7 +1284,7 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
             logger.info(f"Cache hit rate: {result.get('hit_rate', 'unknown')}")
         return result
 
-    @mcp.tool()
+    @mcp.tool(annotations=IDEMPOTENT_CHANGE)
     def clear_cache() -> Dict[str, Any]:
         """
         Clear the server cache.
@@ -1270,7 +1300,7 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
             logger.error(f"Failed to clear cache")
         return result
 
-    @mcp.tool()
+    @mcp.tool(annotations=READ_ONLY)
     def get_telemetry() -> Dict[str, Any]:
         """
         Get system telemetry from the server.
@@ -1284,9 +1314,9 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
             logger.info(f"Commands executed: {result.get('commands_executed', 0)}")
         return result
 
-    @mcp.tool()
+    @mcp.tool(annotations=UNRESTRICTED)
     def execute_command(command: str, use_cache: bool = True,
-                        async_mode: bool = False, timeout: int = 300) -> Dict[str, Any]:
+                        async_mode: bool = False, timeout: int | None = None) -> Dict[str, Any]:
         """
         Execute an arbitrary command on the server.
 
@@ -1300,7 +1330,7 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
             Command execution results
         """
         try:
-            logger.info(f"Executing command: {command}")
+            logger.info("Submitting command")
             result = bear_client.execute_command(command, use_cache, async_mode, timeout)
             if "error" in result:
                 logger.error(f"Command failed: {result['error']}")
@@ -1320,7 +1350,7 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
 
             return result
         except Exception as e:
-            logger.error(f"Error executing command '{command}': {str(e)}")
+            logger.error("Error executing command: %s", e)
             return {
                 "success": False,
                 "error": str(e),
@@ -1332,7 +1362,7 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
     # PROCESS MANAGEMENT
     # ============================================================================
 
-    @mcp.tool()
+    @mcp.tool(annotations=READ_ONLY)
     def list_active_processes() -> Dict[str, Any]:
         """
         List all active processes on the server.
@@ -1348,7 +1378,7 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
             logger.error("Failed to list processes")
         return result
 
-    @mcp.tool()
+    @mcp.tool(annotations=READ_ONLY)
     def get_process_status(pid: int) -> Dict[str, Any]:
         """
         Get the status of a specific process.
@@ -1367,7 +1397,7 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
             logger.error(f"Process {pid} not found or error occurred")
         return result
 
-    @mcp.tool()
+    @mcp.tool(annotations=LOCAL_CHANGE)
     def terminate_process(pid: int) -> Dict[str, Any]:
         """
         Terminate a specific running process.
@@ -1386,7 +1416,7 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
             logger.error(f"Failed to terminate process {pid}")
         return result
 
-    @mcp.tool()
+    @mcp.tool(annotations=LOCAL_CHANGE)
     def pause_process(pid: int) -> Dict[str, Any]:
         """
         Pause a specific running process.
@@ -1405,7 +1435,7 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
             logger.error(f"Failed to pause process {pid}")
         return result
 
-    @mcp.tool()
+    @mcp.tool(annotations=LOCAL_CHANGE)
     def resume_process(pid: int) -> Dict[str, Any]:
         """
         Resume a paused process.
@@ -1424,7 +1454,7 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
             logger.error(f"Failed to resume process {pid}")
         return result
 
-    @mcp.tool()
+    @mcp.tool(annotations=READ_ONLY)
     def get_process_dashboard() -> Dict[str, Any]:
         """
         Get process dashboard with visual status indicators.
@@ -1446,7 +1476,7 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
     # ASYNC TASK MANAGEMENT
     # ============================================================================
 
-    @mcp.tool()
+    @mcp.tool(annotations=READ_ONLY)
     def get_task_status(task_id: str) -> Dict[str, Any]:
         """
         Poll the status of an async task submitted with async_mode=True.
@@ -1471,7 +1501,7 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
             logger.info(f"Task {task_id} status: {status}")
         return result
 
-    @mcp.tool()
+    @mcp.tool(annotations=READ_ONLY)
     def list_async_tasks(offset: int = 0, limit: int = 50) -> Dict[str, Any]:
         """
         List a page of async tasks and their current status.
@@ -1488,7 +1518,7 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
         logger.info(f"Found {result.get('total', 0)} async task(s)")
         return result
 
-    @mcp.tool()
+    @mcp.tool(annotations=IDEMPOTENT_CHANGE)
     def cancel_async_task(task_id: str) -> Dict[str, Any]:
         """
         Cancel a queued or running async task.
@@ -1530,10 +1560,10 @@ def main():
         logger.debug("Debug logging enabled")
 
     logger.info(f"Starting BEAR MCP Client v{VERSION}")
-    logger.info(f"Backend configured at: {args.server} (checked only on tool requests)")
 
     try:
         bear_client = BearClient(args.server, args.timeout)
+        logger.info("Backend configured at: %s (checked only on tool requests)", bear_client.server_url)
 
         mcp = setup_mcp_server(bear_client)
         logger.info("Starting BEAR MCP server")

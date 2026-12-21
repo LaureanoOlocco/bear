@@ -41,7 +41,6 @@ import mmap
 import os
 from pathlib import Path
 import re
-import shlex
 import stat
 import struct
 import tempfile
@@ -353,9 +352,9 @@ def triage(params: dict, execute_command: Callable, check_cancelled: Callable = 
             checks["pe"] = checks["checksec"] = {"success": False, "status": "failed", "error": str(exc)}
     elif format_name == "ELF" and (size <= SCAN_LIMIT or params.get("full_scan", False)):
         for name, command in {
-            "checksec": f"checksec --file={shlex.quote(path)}",
-            "elf_header": f"readelf -h -- {shlex.quote(path)}",
-            "dynamic_symbols": f"readelf -Ws -- {shlex.quote(path)}",
+            "checksec": ["checksec", f"--file={path}"],
+            "elf_header": ["readelf", "-h", "--", str(path)],
+            "dynamic_symbols": ["readelf", "-Ws", "--", str(path)],
         }.items():
             checks[name] = execute_command(command, use_cache=params.get("use_cache", True), cache_params=params)
     else:
