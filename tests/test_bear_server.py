@@ -292,6 +292,11 @@ class TestTriageEndpoints:
 
 @pytest.fixture
 def ghidra_files(tmp_path, monkeypatch):
+    from bear.ghidra_cache import ResultCache
+
+    monkeypatch.setenv("BEAR_GHIDRA_BACKEND", "headless")
+    monkeypatch.setenv("BEAR_GHIDRA_CACHE_ENABLED", "true")
+    monkeypatch.setattr(bear_server, "ghidra_cache", ResultCache(tmp_path / "results", 60, 1024**2))
     binary = tmp_path / "a binary 'with quotes' $(touch nope)"
     binary.write_bytes(b"binary version one")
     headless = tmp_path / "Ghidra installation" / "support" / "analyzeHeadless"
@@ -324,6 +329,130 @@ def ghidra_files(tmp_path, monkeypatch):
 
 class TestGhidraEndpoints:
     """Tests for Ghidra-related endpoints"""
+
+    @given(st.text(), st.lists(st.text()))
+    @example("===BEAR_JSON_END===", ["===BEAR_JSON_START===", "a\nb"])
+    def test_decode_script_output_preserves_marker_text(self, name, lines):
+        import json
+        from bear.ghidra_backend import START, END, parse_output
+
+        obj = {"functions": [{"name": name, "lines": lines}]}
+        stream = b"INFO: " + START + json.dumps(obj).encode() + END + b" REPORT: Save succeeded"
+        assert parse_output(stream, {}, imported=False) == obj
+
+    def test_cache_expiry_and_budget(self, tmp_path):
+        from bear.ghidra_cache import ResultCache
+
+        result = {"success": True, "functions": [{"name": "entry"}]}
+        expired = ResultCache(tmp_path / "results", 0, 1024**2)
+        expired.put("key", result)
+        assert expired.get("key") is None
+        budget = ResultCache(tmp_path / "small", 60, 8)
+        budget.put("key", result)
+        assert budget.get("key") is None
+
+    def test_cache_roundtrip_after_async_call(self, ghidra_files, monkeypatch):
+        binary, _, execute = ghidra_files
+        queued = []
+        monkeypatch.setattr(bear_server, "submit_task", lambda operation, label: queued.append(operation))
+        params = bear_server.GhidraFunctionsRequest(binary=str(binary), async_mode=True)
+        bear_server.ghidra_functions(params)
+        result = queued.pop()()
+        result["functions"].append({"name": "caller edit"})
+        sync = bear_server.ghidra_functions(params.model_copy(update={"async_mode": False}))
+        assert sync["success"] and sync["functions"] == []
+        assert execute.call_count == 1
+
+    def test_cache_survives_reopening_and_checks_generation(self, ghidra_files, client, monkeypatch):
+        from bear.ghidra_cache import ResultCache
+
+        binary, _, execute = ghidra_files
+        url = "/api/tools/ghidra/functions"
+        params = {"binary": str(binary), "fields": ["address"], "limit": 2}
+        expected = client.post(url, json=params).json()
+        assert expected["success"]
+        store = ResultCache(bear_server.ghidra_cache.directory, 60, 1024**2)
+        monkeypatch.setattr(bear_server, "ghidra_cache", store)
+        assert client.post(url, json=params).json() == expected
+        assert execute.call_count == 1
+        assert client.get("/api/cache/stats").json()["ghidra"]["hits"] == 1
+        assert client.post(url, json={**params, "offset": 2}).json()["success"]
+        assert execute.call_count == 2
+        ready, = (binary.parent / "projects").glob("*/ready.json")
+        ready.unlink()
+        assert client.post(url, json=params).json() == expected
+        assert execute.call_count == 3 and "-import" in execute.call_args.args[0]
+        monkeypatch.setattr(bear_server, "cache", MagicMock())
+        assert client.post("/api/cache/clear").json()["success"]
+        assert store.stats()["size"] == 0
+        assert client.post(url, json=params).json() == expected
+        assert execute.call_count == 4 and "-process" in execute.call_args.args[0]
+
+    def test_cache_invalidates_script_and_limits(self, ghidra_files, client, monkeypatch):
+        from bear import ghidra_backend
+
+        binary, _, execute = ghidra_files
+        monkeypatch.setattr(ghidra_backend, "SCRIPTS", binary.parent)
+        script = binary.parent / "InspectBinary.java"
+        params = {"binary": str(binary)}
+        for version in ("first", "second", "second"):
+            script.write_text(version)
+            assert client.post("/api/tools/ghidra/functions", json=params).json()["success"]
+        assert execute.call_count == 2
+        monkeypatch.setenv("BEAR_MAX_OUTPUT_BYTES", "1000")
+        assert client.post("/api/tools/ghidra/functions", json=params).json()["success"]
+        assert execute.call_count == 3
+
+    def test_cache_hit_checks_for_mid_query_mutation(self, ghidra_files, client, monkeypatch):
+        binary, _, execute = ghidra_files
+        params = {"binary": str(binary)}
+        url = "/api/tools/ghidra/functions"
+        assert client.post(url, json=params).json()["success"]
+        original = bear_server.ghidra_cache.get
+
+        def mutate(key):
+            result = original(key)
+            binary.write_bytes(b"unrelated file")
+            return result
+
+        monkeypatch.setattr(bear_server.ghidra_cache, "get", mutate)
+        assert "changed" in client.post(url, json=params).json()["error"]
+        assert execute.call_count == 1
+
+    def test_bounded_batch_and_page_arguments(self, ghidra_files, client):
+        binary, _, execute = ghidra_files
+        params = {"binary": str(binary)}
+        url = "/api/tools/ghidra/"
+        batch = ["main", "0x1000"]
+        result = client.post(url + "decompile", json={**params, "functions": batch}).json()
+        assert result["function"] == batch
+        assert execute.call_args.args[0][-3:] == ["batch", *batch]
+        for invalid in ([], ["all"], ["x"] * 33, ["-import"], [" "]):
+            assert client.post(url + "decompile", json={**params, "functions": invalid}).status_code == 400
+        assert client.post(url + "decompile", json={**params, "function": "main", "functions": batch}).status_code == 400
+        page = {**params, "offset": 2, "fields": ["address", "size"], "name_contains": "parse"}
+        assert client.post(url + "functions", json=page).json()["success"]
+        assert execute.call_args.args[0][-6:] == [
+            "functions", "2", "100", "name=parse", "address=", "fields=address,size"]
+        for invalid in ({"offset": -1}, {"limit": 0}, {"limit": 501}, {"address": "bad?"}, {"fields": ["x"]}):
+            assert client.post(url + "functions", json={**page, **invalid}).status_code == 400
+        assert execute.call_count == 2
+
+    def test_worker_failure_preserves_ready_snapshot(self, ghidra_files, monkeypatch):
+        binary, _, execute = ghidra_files
+        params = bear_server.GhidraFunctionsRequest(binary=str(binary))
+        assert bear_server.ghidra_functions(params)["success"]
+        monkeypatch.setenv("BEAR_GHIDRA_BACKEND", "pyghidra")
+        worker = MagicMock(return_value={"success": False, "error": "worker failed"})
+        monkeypatch.setattr(bear_server.ghidra_sessions, "inspect", worker)
+        with patch("importlib.util.find_spec", return_value=object()):
+            for _ in range(2):
+                assert not bear_server.ghidra_functions(params)["success"]
+        assert worker.call_count == 2 and execute.call_count == 1
+        monkeypatch.setenv("BEAR_GHIDRA_BACKEND", "headless")
+        monkeypatch.setenv("BEAR_GHIDRA_CACHE_ENABLED", "0")
+        assert bear_server.ghidra_functions(params)["success"]
+        assert "-process" in execute.call_args.args[0]
 
     @patch('glob.glob')
     @patch('bear.server.shutil.which')
@@ -549,12 +678,14 @@ INFO REPORT: Import succeeded''',
         assert client.post('/api/tools/ghidra/functions', json={'binary': str(binary)}).json()['success']
         assert '-import' in execute.call_args.args[0]
 
-    def test_four_parallel_calls_serialize_one_import(self, ghidra_files):
+    @pytest.mark.parametrize("cached", [False, True])
+    def test_four_parallel_calls_serialize_one_import(self, ghidra_files, monkeypatch, cached):
         import threading
         import time
         from concurrent.futures import ThreadPoolExecutor
 
         binary, _, execute = ghidra_files
+        monkeypatch.setenv("BEAR_GHIDRA_CACHE_ENABLED", str(cached))
         barrier = threading.Barrier(4)
         active = 0
         maximum = 0
@@ -583,7 +714,8 @@ INFO REPORT: Import succeeded''',
         assert maximum == 1
         commands = [call.args[0] for call in execute.call_args_list]
         assert sum('-import' in argv for argv in commands) == 1
-        assert sum('-process' in argv for argv in commands) == 3
+        assert sum('-process' in argv for argv in commands) == (0 if cached else 3)
+        assert bear_server.ghidra_cache.stats()["hits"] == (3 if cached else 0)
         assert len({argv[1] for argv in commands}) == 1
 
     @pytest.mark.parametrize('failure', [
@@ -600,7 +732,8 @@ INFO REPORT: Import succeeded''',
         binary, _, execute = ghidra_files
         params = {'binary': str(binary)}
         if already_ready:
-            assert client.post('/api/tools/ghidra/functions', json=params).json()['success']
+            # Prime a different query so the failing operation must reach the JVM.
+            assert client.post('/api/tools/ghidra/functions', json={**params, 'limit': 1}).json()['success']
         success = execute.return_value
         execute.return_value = failure
         assert not client.post('/api/tools/ghidra/functions', json=params).json()['success']
@@ -660,6 +793,27 @@ INFO REPORT: Import succeeded''',
         result = json.loads(artifacts.artifact_path(result['artifact']['artifact_id']).read_bytes())
         assert result['success'] and result['decompiled'] == payload
 
+    def test_large_headless_log_does_not_require_a_full_python_copy(self, tmp_path):
+        import mmap
+        import tracemalloc
+        from bear.ghidra_backend import parse_output
+
+        path = tmp_path / "headless.log"
+        with path.open("wb") as out:
+            out.seek(32 * 1024**2)
+            out.write(b'===BEAR_JSON_START===\n{"functions":[]}\n===BEAR_JSON_END===\nREPORT: Save succeeded')
+        with path.open("rb") as source, mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ) as output:
+            already_tracing = tracemalloc.is_tracing()
+            if not already_tracing:
+                tracemalloc.start()
+            try:
+                before = tracemalloc.get_traced_memory()[1]
+                assert parse_output(output, {}, imported=False) == {"functions": []}
+                assert tracemalloc.get_traced_memory()[1] - before < 1024**2
+            finally:
+                if not already_tracing:
+                    tracemalloc.stop()
+
     @pytest.mark.parametrize('backend', ['auto', 'ghidra'])
     def test_default_disassembly_uses_ghidra(self, backend, ghidra_files, client):
 
@@ -699,6 +853,7 @@ INFO REPORT: Import succeeded''',
         assert '-import' in execute.call_args.args[0]
         second = client.post('/api/tools/ghidra/' + mode, json=params).json()
         assert second['success'] is False
+        assert execute.call_count == 2 and bear_server.ghidra_cache.stats()["size"] == 0
         assert '-process' in execute.call_args.args[0]
 
     @pytest.mark.parametrize('backend', ['auto', 'objdump', 'ghidra'])

@@ -361,7 +361,7 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
 
     @mcp.tool(annotations=LOCAL_OUTPUT)
     def ghidra_decompile(binary: str, function: str = "all", timeout: int | None = None,
-                         async_mode: bool = False) -> Dict[str, Any]:
+                         async_mode: bool = False, functions: list[str] | None = None) -> Dict[str, Any]:
         """
         Decompile a binary using Ghidra and return C-like pseudocode.
 
@@ -371,6 +371,7 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
                       - "all" to decompile all functions
                       - function name (e.g., "main", "vulnerable_func")
                       - address (e.g., "0x401000")
+            functions: Instead of function, up to 32 individual names or addresses in one call.
             timeout: Analysis timeout in seconds (defaults to the server setting)
             async_mode: If True, submit as background task and return task_id immediately.
                         Use get_task_status(task_id) to poll for results.
@@ -385,6 +386,8 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
             "async_mode": async_mode
         }
         logger.info(f"Starting Ghidra decompilation: {binary} function={function} async={async_mode}")
+        if functions is not None:
+            data["functions"] = functions
         result = bear_client.safe_post("api/tools/ghidra/decompile", data)
         if result.get("success"):
             if async_mode:
@@ -428,12 +431,20 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
         return result
 
     @mcp.tool(annotations=LOCAL_OUTPUT)
-    def ghidra_functions(binary: str, timeout: int | None = None, async_mode: bool = False) -> Dict[str, Any]:
+    def ghidra_functions(binary: str, timeout: int | None = None, async_mode: bool = False,
+                         offset: int = 0, limit: int | None = None, name_contains: str = "",
+                         address: str | None = None, fields: list[str] | None = None) -> Dict[str, Any]:
         """
         List functions discovered by Ghidra with addresses, signatures, namespaces, and sizes.
+        Prefer limit=100 and fields=["name","address"] for interactive browsing.
 
         Args:
             binary: Path to the binary file
+            offset: Number of matching functions to skip.
+            limit: Page size (1-500); omitted for legacy full listings.
+            name_contains: Case-sensitive substring.
+            address: Exact hexadecimal entry point.
+            fields: Select from name, address, namespace, signature, size.
             timeout: Analysis timeout in seconds
             async_mode: If True, submit as background task and return task_id immediately.
 
@@ -442,6 +453,8 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
         """
         data = {"binary": binary, "timeout": timeout, "async_mode": async_mode}
         logger.info(f"Listing Ghidra functions: {binary} async={async_mode}")
+        if offset or limit is not None or name_contains or address is not None or fields is not None:
+            data.update(offset=offset, limit=limit, name_contains=name_contains, address=address, fields=fields)
         result = bear_client.safe_post("api/tools/ghidra/functions", data)
         if result.get("success"):
             logger.info(f"Ghidra function listing completed for {binary}")

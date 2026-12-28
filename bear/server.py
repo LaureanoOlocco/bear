@@ -63,6 +63,7 @@ from bear.models import (
     GdbEnhancedRequest,
     GdbRequest,
     GhidraCallgraphRequest,
+    GhidraDecompileRequest,
     GhidraFunctionsRequest,
     GenericCommandRequest,
     GhidraRequest,
@@ -88,6 +89,9 @@ from bear.ui import ModernVisualEngine
 from bear.artifacts import BoundedJSONResponse, bounded_result, read_artifact
 from bear.analysis import router as analysis_router
 from bear.ghidra import DisassembleRequest
+from bear.ghidra_backend import Inspection
+from bear.ghidra_cache import ResultCache, cache_enabled
+from bear.ghidra_sessions import SessionPool
 
 # ============================================================================
 # LOGGING CONFIGURATION
@@ -127,6 +131,7 @@ async def lifespan(app):
         executor, task_executor = task_executor, None
     if executor is not None:
         await asyncio.to_thread(executor.shutdown, wait=True)
+    await asyncio.to_thread(ghidra_sessions.close)
 
 
 API_TOKEN = api_token()
@@ -305,6 +310,10 @@ class BearCache:
 
 
 cache = BearCache()
+ghidra_cache = ResultCache(Path(CACHE_DIR) / "ghidra-results", CACHE_TTL, CACHE_SIZE_LIMIT)
+ghidra_sessions = SessionPool(int(os.getenv("BEAR_GHIDRA_MAX_SESSIONS", "2")),
+                              int(os.getenv("BEAR_GHIDRA_IDLE_TIMEOUT", "900")),
+                              int(os.getenv("BEAR_GHIDRA_HEAP_MB", "1024")))
 
 
 # ============================================================================
@@ -980,12 +989,13 @@ def generate_payload(params: PayloadGenerateRequest):
 
 @app.get("/api/cache/stats")
 def cache_stats():
-    return cache.get_stats()
+    return {**cache.get_stats(), "ghidra": ghidra_cache.stats()}
 
 
 @app.post("/api/cache/clear")
 def clear_cache():
     cache.clear()
+    ghidra_cache.clear()
     return {"success": True, "message": "Cache cleared"}
 
 
@@ -1158,33 +1168,9 @@ def triage_binary(params: TriageRequest):
     return result
 
 
-def build_ghidra_command(binary: str, function_name: str, script_name: str,
-                         project_dir: Path, ghidra_headless: str, reuse: bool = False,
-                         extra_args: Optional[list[str]] = None) -> list[str]:
-    """Build argv for an already locked project."""
-    from bear.ghidra import build_command
-
-    return build_command(ghidra_headless, str(Path(binary).resolve()), project_dir,
-                         reuse, script_name, [function_name, *(extra_args or [])])
-
-
-def extract_ghidra_json(stdout: str) -> Dict[str, Any]:
-    """Extract JSON payload emitted by BEAR Ghidra scripts."""
-    start_marker = "===BEAR_JSON_START==="
-    end_marker = "===BEAR_JSON_END==="
-    if start_marker not in stdout or end_marker not in stdout:
-        raise ValueError("Ghidra output did not include BEAR JSON markers")
-
-    json_start = stdout.index(start_marker) + len(start_marker)
-    json_str = stdout[json_start:].lstrip()
-    payload, json_end = json.JSONDecoder().raw_decode(json_str)
-    if not isinstance(payload, dict) or not json_str[json_end:].lstrip().startswith(end_marker):
-        raise ValueError("Ghidra output did not contain a complete BEAR JSON object")
-    return payload
-
-
 def run_ghidra(params: Dict[str, Any], mode: str, script_name: str,
-               script_target: str, extra_args: Optional[list[str]] = None) -> Dict[str, Any]:
+               script_target: str, extra_args: Optional[list[str]] = None, *,
+               metrics: dict | None = None) -> Dict[str, Any]:
     """Use the same locked, parsed pipeline for synchronous and asynchronous calls."""
     from bear.ghidra import run_project
 
@@ -1199,48 +1185,33 @@ def run_ghidra(params: Dict[str, Any], mode: str, script_name: str,
             lambda: run_ghidra({**params, "async_mode": False}, mode, script_name, script_target, extra_args),
             label=f"ghidra_{mode}",
         )
-    analysis_binary = str(Path(binary).resolve())
+    started = time.monotonic()
+    metrics = metrics if metrics is not None else {}
     headless = str(Path(headless).resolve())
+    inspection = Inspection(binary, str(Path(binary).resolve()), mode, script_name,
+                            (script_target, *(extra_args or [])), params.get("timeout") or command_timeout())
+    backend = os.getenv("BEAR_GHIDRA_BACKEND", "headless")
+    if backend not in {"headless", "pyghidra"}:
+        raise ValueError("BEAR_GHIDRA_BACKEND must be headless or pyghidra")
+    if backend == "pyghidra":
+        from importlib.util import find_spec
+
+        if find_spec("pyghidra") is None or find_spec("jpype") is None:
+            raise ValueError("PyGhidra requires pyghidra and JPype1 from the Ghidra installation")
+    query = inspection.identity(backend)
 
     def inspect(project: Path, reuse: bool) -> Dict[str, Any]:
-        command = build_ghidra_command(analysis_binary, script_target, script_name, project,
-                                       headless, reuse, extra_args)
-        result = execute_command(command, use_cache=False, timeout=params.get("timeout"))
-        check_task_cancelled()
-        if (not result.get("success") or result.get("timed_out") or result.get("cancelled")
-                or result.get("return_code", 0) != 0):
-            return {"success": False, "error": f"Ghidra {mode} failed or produced no output", "details": result}
-        update_task_progress(stage="parsing")
-        try:
-            stdout = result.get("stdout", "")
-            if result.get("stdout_artifact"):
-                from bear.artifacts import artifact_path
+        if reuse and backend == "pyghidra":
+            metrics["backend"] = backend
+            return ghidra_sessions.inspect(Path(headless), project, query["script_sha256"],
+                                           inspection, check_task_cancelled, metrics)
+        metrics["backend"] = "headless"
+        return inspection.headless(headless, project, reuse, execute_command, update_task_progress,
+                                   check_task_cancelled, metrics)
 
-                stdout = Path(artifact_path(result["stdout_artifact"]["artifact_id"])).read_text(
-                    encoding="utf-8", errors="replace")
-            inspected = extract_ghidra_json(stdout)
-            # Headless may exit zero after a failed import/save. Script JSON is
-            # emitted before saving, so it alone cannot certify a reusable project.
-            completion = stdout.rpartition("===BEAR_JSON_END===")[2]
-            if ("REPORT: Save succeeded" not in completion
-                    or (not reuse and "REPORT: Import succeeded" not in completion)):
-                raise ValueError("Ghidra did not confirm successful project save/import")
-        except (ValueError, OSError, KeyError) as e:
-            failure = {
-                "success": False,
-                "error": f"Failed to parse Ghidra {mode} output: {str(e)}",
-                "raw_output": result.get("stdout", ""),
-            }
-            for field in ("stderr", "stdout_artifact", "stderr_artifact"):
-                if result.get(field):
-                    failure[field] = result[field]
-            return failure
-        if mode in ("decompile", "disassemble"):
-            key = "decompiled" if mode == "decompile" else "disassembled"
-            return {"success": True, "binary": binary, "function": script_target, key: inspected}
-        return {**inspected, "success": True, "mode": mode}
-
-    result = run_project(analysis_binary, headless, inspect, check_task_cancelled, update_task_progress)
+    result = run_project(inspection.resolved_binary, headless, inspect, check_task_cancelled, update_task_progress,
+                         query=query, cache=ghidra_cache if cache_enabled() else None, metrics=metrics,
+                         snapshot=backend == "pyghidra")
     if result.get("success"):
         payload = result.get("decompiled", result.get("disassembled", result))
         failures = [item for item in payload.get("functions", []) if item.get("error")]
@@ -1249,7 +1220,8 @@ def run_ghidra(params: Dict[str, Any], mode: str, script_name: str,
             result = {**result, "success": False,
                       "error": payload.get("error") or f"{len(failures)} function(s) failed",
                       "partial": bool(failures) and len(failures) < len(payload["functions"])}
-    logger.info("Ghidra mode=%s success=%s error=%s", mode, result.get("success"), result.get("error", ""))
+    metrics["elapsed_ms"] = round((time.monotonic() - started) * 1000, 3)
+    logger.info("Ghidra mode=%s success=%s metrics=%s", mode, result.get("success"), metrics)
     return result
 
 
@@ -1259,9 +1231,11 @@ def run_ghidra_inspection(params: Dict[str, Any], mode: str, extra_args: list[st
 
 
 @app.post("/api/tools/ghidra/decompile")
-def ghidra_decompile(params: GhidraRequest):
+def ghidra_decompile(params: GhidraDecompileRequest):
     """Decompile using a persistent analyzed Ghidra project."""
     params = params.model_dump()
+    if params.get("functions"):
+        return run_ghidra(params, "decompile", "DecompileFunction.java", "batch", params["functions"])
     return run_ghidra(params, "decompile", "DecompileFunction.java", params["function"])
 
 
@@ -1275,8 +1249,7 @@ def ghidra_disassemble(params: GhidraRequest):
 @app.post("/api/tools/ghidra/functions")
 def ghidra_functions(params: GhidraFunctionsRequest):
     """List functions discovered by Ghidra."""
-    params = params.model_dump()
-    return run_ghidra_inspection(params, "functions", [])
+    return run_ghidra_inspection(params.model_dump(), "functions", params.script_args())
 
 
 @app.post("/api/tools/ghidra/xrefs")

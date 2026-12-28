@@ -142,6 +142,16 @@ def test_http_timeout_is_independent_of_ghidra_timeout(server, bear_client, http
     assert http.call_args.kwargs["timeout"] == (3, 42)
 
 
+def test_ghidra_batch_and_projection_options(server, http):
+    invoke(server, "ghidra_decompile", binary="test", functions=["a", "b"], async_mode=True)
+    assert http.call_args.kwargs["json"] == {
+        "binary": "test", "function": "all", "functions": ["a", "b"], "async_mode": True}
+    invoke(server, "ghidra_functions", binary="test", limit=3, fields=["name"], offset=2)
+    assert http.call_args.kwargs["json"] == {
+        "binary": "test", "fields": ["name"], "limit": 3, "offset": 2, "name_contains": "",
+        "address": None, "async_mode": False}
+
+
 def test_registered_tools_recover_without_restarting_mcp(server, http, sleep):
     async def exercise():
         async with Client(server) as client:

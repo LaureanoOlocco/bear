@@ -3,7 +3,7 @@
 
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from bear.config import command_timeout
 
@@ -180,10 +180,36 @@ class GhidraRequest(BearBaseModel):
     async_mode: bool = False
 
 
+class GhidraDecompileRequest(GhidraRequest):
+    functions: list[str] | None = Field(default=None, min_length=1, max_length=32)
+
+    @model_validator(mode="after")
+    def validate_batch(self):
+        if self.functions is not None:
+            if self.function != "all":
+                raise ValueError("Choose function or functions")
+            if any(not name.strip() or name.strip().lower() == "all" or len(name) > 256
+                   for name in self.functions):
+                raise ValueError("Batch targets must be individual names or addresses (1-256 characters)")
+        return self
+
+
 class GhidraFunctionsRequest(BearBaseModel):
     binary: str = Field(min_length=1)
+    offset: int = Field(default=0, ge=0, le=2**31 - 501)
+    limit: int | None = Field(default=None, ge=1, le=500)
+    name_contains: str = Field(default="", max_length=256)
+    address: str | None = Field(default=None, pattern=r"^(0[xX])?[0-9a-fA-F]{1,16}$")
+    fields: list[Literal["name", "address", "namespace", "signature", "size"]] | None = Field(
+        default=None, min_length=1, max_length=5)
     timeout: int = Field(default_factory=command_timeout, ge=1)
     async_mode: bool = False
+
+    def script_args(self) -> list[str]:
+        if not (self.offset or self.limit or self.name_contains or self.address or self.fields):
+            return []  # Preserve the legacy full listing.
+        return [str(self.offset), str(self.limit or 100), "name=" + self.name_contains,
+                "address=" + (self.address or ""), "fields=" + ",".join(self.fields or [])]
 
 
 class GhidraXrefsRequest(BearBaseModel):

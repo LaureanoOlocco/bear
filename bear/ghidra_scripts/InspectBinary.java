@@ -40,7 +40,7 @@ public class InspectBinary extends GhidraScript {
         String mode = (args != null && args.length > 0) ? args[0].trim().toLowerCase() : "functions";
 
         if (mode.equals("functions")) {
-            emitFunctions();
+            emitFunctions(args);
         } else if (mode.equals("xrefs")) {
             String target = (args != null && args.length > 1) ? args[1].trim() : "";
             String direction = (args != null && args.length > 2) ? args[2].trim().toLowerCase() : "both";
@@ -56,25 +56,51 @@ public class InspectBinary extends GhidraScript {
         }
     }
 
-    private void emitFunctions() {
+    private void emitFunctions(String[] args) {
+        boolean paged = args != null && args.length == 6;
+        int offset = paged ? Integer.parseInt(args[1]) : 0;
+        int limit = paged ? Integer.parseInt(args[2]) : Integer.MAX_VALUE;
+        String name = paged ? args[3].substring("name=".length()) : "";
+        String entry = paged ? args[4].substring("address=".length()) : "";
+        String fields = paged ? args[5].substring("fields=".length()) : "";
+        Set<String> selected = new LinkedHashSet<>(List.of((fields.isEmpty()
+                ? "name,address,namespace,signature,size" : fields).split(",")));
         FunctionManager fm = currentProgram.getFunctionManager();
-        FunctionIterator functions = fm.getFunctions(true);
-        List<String> rows = new ArrayList<>();
-
-        while (functions.hasNext() && !monitor.isCancelled()) {
-            Function func = functions.next();
-            StringBuilder row = new StringBuilder();
-            row.append("    {\n");
-            row.append("      \"name\": \"").append(escapeJson(func.getName())).append("\",\n");
-            row.append("      \"address\": \"").append(func.getEntryPoint().toString()).append("\",\n");
-            row.append("      \"namespace\": \"").append(escapeJson(func.getParentNamespace().getName(true))).append("\",\n");
-            row.append("      \"signature\": \"").append(escapeJson(func.getSignature().toString())).append("\",\n");
-            row.append("      \"size\": ").append(func.getBody().getNumAddresses()).append("\n");
-            row.append("    }");
-            rows.add(row.toString());
+        java.util.Iterator<Function> functions;
+        if (entry.isEmpty()) {
+            functions = fm.getFunctions(true);
+        } else {
+            Address address = parseAddr(entry);
+            Function match = address == null ? null : fm.getFunctionAt(address);
+            functions = (match == null ? List.<Function>of() : List.of(match)).iterator();
         }
 
-        emitObject("\"functions\": [\n" + String.join(",\n", rows) + "\n  ]");
+        StringBuilder rows = new StringBuilder("\"functions\": [\n");
+        int matched = 0;
+        int count = 0;
+        boolean more = false;
+        while (functions.hasNext() && !monitor.isCancelled()) {
+            Function func = functions.next();
+            if (!func.getName().contains(name) || matched++ < offset) continue;
+            if (count == limit) {
+                more = true;
+                break;
+            }
+            List<String> row = new ArrayList<>();
+            if (selected.contains("name")) row.add("\"name\":\"" + escapeJson(func.getName()) + "\"");
+            if (selected.contains("address")) row.add("\"address\":\"" + func.getEntryPoint() + "\"");
+            if (selected.contains("namespace")) row.add("\"namespace\":\"" + escapeJson(func.getParentNamespace().getName(true)) + "\"");
+            if (selected.contains("signature")) row.add("\"signature\":\"" + escapeJson(func.getSignature().toString()) + "\"");
+            if (selected.contains("size")) row.add("\"size\":" + func.getBody().getNumAddresses());
+            if (count++ != 0) rows.append(",\n");
+            rows.append("{").append(String.join(",", row)).append("}");
+        }
+        rows.append("\n]");
+        if (paged) {
+            rows.append(",\"offset\":").append(offset).append(",\"next_offset\":")
+                .append(more ? Integer.toString(offset + count) : "null");
+        }
+        emitObject(rows.toString());
     }
 
     private void emitXrefs(String target, String direction, String targetType) {

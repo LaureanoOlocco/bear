@@ -143,8 +143,83 @@ All Ghidra operations share one persistent analyzed project per binary, protecte
 by an OS file lock. Different functions and inspection modes reuse it with
 `-process -noanalysis`; identical-binary requests are serialized. Changed binary
 contents or Ghidra identity invalidate reuse, and failed imports are not published
-as ready projects. Projects survive backend restarts. Ghidra still launches a JVM
-per query, and content fingerprinting still reads the binary.
+as ready projects. Projects survive backend restarts. The default `headless`
+backend starts a JVM for each cache miss. Content checks still read the binary
+before and after a successful query, including cache hits.
+
+### Interactive static analysis
+
+`ghidra_functions` accepts a page size (`limit`, 1–500), `offset`, a case-sensitive
+`name_contains`, an exact hexadecimal entry `address`, and a list of `fields`
+(`name`, `address`, `namespace`, `signature`, `size`). The script filters before
+counting and stops after one lookahead row. Use `next_offset` until it is `null`.
+With filtering or projection, pages default to 100 rows. Existing calls with no
+options still return the full listing.
+
+```json
+{"binary":"/path/to/program","fields":["name","address"],"limit":50}
+```
+
+`ghidra_decompile` accepts `functions` for 1–32 names or addresses in a single
+invocation. It returns rows in request order, including per-target errors.
+Use the existing `function` field for one target or a full listing. Large
+outputs still use artifacts; prefer small batches to limit heap usage.
+
+```json
+{"binary":"/path/to/program","functions":["main","sum"]}
+```
+
+The result cache stores successful JSON up to 4 MiB per entry in
+`BEAR_CACHE_DIR/ghidra-results`. Its key includes the verified binary and Ghidra
+fingerprints, project generation, backend, Java sources, query and output limits.
+The project lock serializes duplicate misses. Failed or partial queries are
+excluded. `GET /api/cache/stats` includes a `ghidra` section; `POST /api/cache/clear`
+clears both caches. Keep the cache directory private: it can contain pseudocode
+and local paths. Disabling caching does not delete previous entries.
+
+### Optional persistent JVMs
+
+Tested with Ghidra 12.1, PyGhidra 3.1.0 and Python 3.13 on Linux. Run the
+backend with the optional dependencies, keeping your existing MCP client:
+
+```bash
+BEAR_GHIDRA_BACKEND=pyghidra uv run --extra pyghidra bear-server
+```
+
+The initial import still uses `analyzeHeadless`. The first uncached inspection
+of an existing project starts a separate process, copies the analyzed project
+to a private snapshot and opens it there. Later calls reuse the program and
+JVM. Budget disk space for one additional project copy per active session.
+The Java heap setting excludes native memory. Workers are separate processes;
+run BEAR in an isolated lab when handling untrusted input.
+
+Timeout, cancellation or worker failure discards the affected worker. A fresh
+request can reopen the verified original. BEAR does not replay a failed call.
+Idle expiration, eviction and normal shutdown remove the snapshot. An abrupt
+server kill can leave `session-*` directories under the project root. Clean
+those only while BEAR and all workers are stopped. Restart with
+`BEAR_GHIDRA_BACKEND=headless` to use the default backend again.
+
+### Reproduce Ghidra measurements
+
+From the repo root on Linux x86-64 with GCC and GNU ld (including `i386pep`):
+
+```bash
+uv run --extra pyghidra python -m benchmarks.ghidra --pyghidra --sizes 8 128 --repeats 3
+```
+
+The benchmark builds benign arithmetic ELF and PE fixtures in temporary
+directories and analyzes them statically. It checks result equality for function
+lists, single-function decompilation and incoming references across repeated
+queries, the optional worker and the cache. Omit both PyGhidra options to test
+headless alone. Use `--formats elf` on hosts without PE linker support.
+
+JSON includes per-fixture P50/P95 and individual backend timings in milliseconds.
+Import, worker startup, uncached calls, cache fill and hits are separate. Timings
+exclude MCP/network overhead; JSON serialization is measured separately. Startup
+and analysis fields depend on the Ghidra log format. Peak RSS and CPU are
+sampled across the process tree every 50 ms; short requests can lack CPU samples.
+Increase `--repeats` for meaningful tail percentiles.
 
 ### Bounded Analysis
 
@@ -236,6 +311,13 @@ resource and batches to 256 MiB total; explicit limits are capped by the schema.
 | `BEAR_MAX_ARTIFACT_BYTES` | 268435456 | Maximum single artifact size |
 | `BEAR_ARTIFACT_DIR` | `.bear_artifacts` | Persistent output storage |
 | `BEAR_GHIDRA_PROJECT_DIR` | `/var/tmp/bear_ghidra_projects_<uid>` | Persistent analyzed projects |
+| `BEAR_GHIDRA_CACHE_ENABLED` | `true` | Enable Ghidra result reads and writes |
+| `BEAR_CACHE_TTL` | `3600` | Expiration in seconds for both caches |
+| `BEAR_CACHE_SIZE_LIMIT` | `1073741824` | Disk budget in bytes per cache |
+| `BEAR_GHIDRA_BACKEND` | `headless` | `headless` or `pyghidra` |
+| `BEAR_GHIDRA_MAX_SESSIONS` | `2` | Maximum concurrent PyGhidra JVMs per backend |
+| `BEAR_GHIDRA_IDLE_TIMEOUT` | `900` | Idle seconds before snapshot removal |
+| `BEAR_GHIDRA_HEAP_MB` | `1024` | Maximum Java heap per PyGhidra JVM in MiB |
 
 Ghidra project paths must not contain hidden (`.name`) components. Artifact and
 project retention is manual: stop BEAR and clear artifacts together with command
@@ -263,6 +345,10 @@ bear/
   analysis.py        # Bounded native analysis and PE resources
   artifacts.py       # Lossless paged outputs
   ghidra.py          # Persistent project lifecycle and locking
+  ghidra_backend.py  # Inspection identity and output parsing
+  ghidra_cache.py    # Verified result cache
+  ghidra_sessions.py # Persistent worker lifecycle
+  ghidra_worker.py   # Optional PyGhidra child process
   ui.py              # Colors, banner, log formatting
   ghidra_scripts/    # Ghidra headless Java scripts
 tests/

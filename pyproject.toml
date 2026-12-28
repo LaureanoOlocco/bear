@@ -18,6 +18,9 @@ dependencies = [
     "uvicorn[standard]>=0.30.0,<1.0.0",
 ]
 
+[project.optional-dependencies]
+pyghidra = ["pyghidra==3.1.0", "jpype1==1.5.2"]
+
 [project.scripts]
 bear-mcp = "bear.mcp:main"
 bear-server = "bear.server:main"

@@ -22,9 +22,6 @@ import ghidra.program.model.listing.FunctionManager;
 import ghidra.program.model.address.Address;
 import ghidra.util.task.TaskMonitor;
 
-import java.util.ArrayList;
-import java.util.List;
-
 public class DecompileFunction extends GhidraScript {
 
     private DecompInterface decompiler;
@@ -33,8 +30,15 @@ public class DecompileFunction extends GhidraScript {
     public void run() throws Exception {
         // Initialize decompiler
         decompiler = new DecompInterface();
-        decompiler.openProgram(currentProgram);
+        try {
+            decompiler.openProgram(currentProgram);
+            emitResults();
+        } finally {
+            decompiler.dispose();
+        }
+    }
 
+    private void emitResults() {
         String[] args = getScriptArgs();
         String target = (args != null && args.length > 0) ? args[0].trim() : "all";
 
@@ -48,73 +52,60 @@ public class DecompileFunction extends GhidraScript {
         json.append("  \"format\": \"").append(escapeJson(currentProgram.getExecutableFormat())).append("\",\n");
         json.append("  \"functions\": [\n");
 
-        List<String> functionResults = new ArrayList<>();
-
-        if (target.equalsIgnoreCase("all")) {
-            // Decompile all functions
-            FunctionIterator functions = fm.getFunctions(true);
-            while (functions.hasNext() && !monitor.isCancelled()) {
-                Function func = functions.next();
-                String result = decompileFunction(func);
-                if (result != null) {
-                    functionResults.add(result);
-                }
+        if (target.equals("batch") && args.length > 1) {
+            for (int i = 1; i < args.length && !monitor.isCancelled(); i++) {
+                String item = args[i].trim();
+                Function function = resolveFunction(fm, item);
+                if (i > 1) json.append(",\n");
+                json.append(function == null
+                        ? "{\"error\":\"Function not found\",\"target\":\"" + escapeJson(item) + "\"}"
+                        : decompileFunction(function));
             }
-        } else if (target.startsWith("0x") || target.startsWith("0X") || isHexString(target)) {
-            // Find by address
-            Address addr = parseAddr(target);
-            if (addr != null) {
-                Function func = fm.getFunctionAt(addr);
-                if (func == null) {
-                    func = fm.getFunctionContaining(addr);
-                }
-                if (func != null) {
-                    String result = decompileFunction(func);
-                    if (result != null) {
-                        functionResults.add(result);
-                    }
-                } else {
-                    json.append("  ],\n");
-                    json.append("  \"error\": \"Function not found at address: ").append(target).append("\"\n");
-                    json.append("}\n");
-                    json.append("===BEAR_JSON_END===");
-                    println(json.toString());
-                    decompiler.dispose();
-                    return;
-                }
+        } else if (target.equalsIgnoreCase("all")) {
+            // Keep one output buffer instead of a second full list and a joined copy.
+            FunctionIterator functions = fm.getFunctions(true);
+            boolean first = true;
+            while (functions.hasNext() && !monitor.isCancelled()) {
+                if (!first) json.append(",\n");
+                json.append(decompileFunction(functions.next()));
+                first = false;
             }
         } else {
-            // Find by name
-            Function func = findFunctionByName(target);
+            Function func = resolveFunction(fm, target);
             if (func != null) {
-                String result = decompileFunction(func);
-                if (result != null) {
-                    functionResults.add(result);
-                }
+                json.append(decompileFunction(func));
             } else {
                 json.append("  ],\n");
-                json.append("  \"error\": \"Function not found: ").append(escapeJson(target)).append("\"\n");
+                json.append("  \"error\": \"Function not found");
+                if (isAddress(target)) json.append(" at address");
+                json.append(": ").append(escapeJson(target)).append("\"\n");
                 json.append("}\n");
                 json.append("===BEAR_JSON_END===");
                 println(json.toString());
-                decompiler.dispose();
                 return;
             }
         }
 
-        // Join function results
-        json.append(String.join(",\n", functionResults));
         json.append("\n  ]\n");
         json.append("}\n");
         json.append("===BEAR_JSON_END===");
 
         println(json.toString());
-        decompiler.dispose();
+    }
+
+    private boolean isAddress(String target) {
+        return target.startsWith("0x") || target.startsWith("0X") || isHexString(target);
+    }
+
+    private Function resolveFunction(FunctionManager fm, String target) {
+        if (!isAddress(target)) return findFunctionByName(target);
+        Address address = parseAddr(target);
+        if (address == null) return null;
+        Function function = fm.getFunctionAt(address);
+        return function != null ? function : fm.getFunctionContaining(address);
     }
 
     private String decompileFunction(Function func) {
-        if (func == null) return null;
-
         DecompileResults results = decompiler.decompileFunction(func, 60, monitor);
 
         StringBuilder sb = new StringBuilder();

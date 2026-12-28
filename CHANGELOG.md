@@ -2,6 +2,15 @@
 
 All notable changes to BEAR will be documented in this file.
 
+## Unreleased
+
+- Cache verified Ghidra results under the project lock and expose cache stats.
+- Add paginated, filtered function listings and bounded decompilation batches
+  to the existing API and MCP tools.
+- Add an opt-in PyGhidra backend with isolated JVMs, idle eviction, cancellation
+  and recovery. Headless remains the default and performs all initial imports.
+- Add static ELF/PE benchmarks with result parity checks and per-stage timings.
+
 ## [1.5.0] - 2026-12-21
 
 - Added optional `BEAR_API_TOKEN` authentication for all routes and the MCP
