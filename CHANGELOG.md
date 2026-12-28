@@ -2,14 +2,26 @@
 
 All notable changes to BEAR will be documented in this file.
 
-## Unreleased
+## [2.0.0] - 2026-12-28
 
 - Cache verified Ghidra results under the project lock and expose cache stats.
 - Add paginated, filtered function listings and bounded decompilation batches
   to the existing API and MCP tools.
 - Add an opt-in PyGhidra backend with isolated JVMs, idle eviction, cancellation
   and recovery. Headless remains the default and performs all initial imports.
-- Add static ELF/PE benchmarks with result parity checks and per-stage timings.
+- Publish rolling latency and failure counts via `get_telemetry` and `/api/telemetry`.
+- Resolve decompilation batches with one name scan, including names like `add0`.
+- Separate task scheduling, command caching, telemetry and Ghidra backend selection
+  from the API server. Keep existing HTTP routes, MCP tool names and defaults.
+- Add static ELF/PE benchmarks, an optional median speed check and real Ghidra
+  integration tests covering the MCP and API contracts.
+
+**Upgrade:** restart the backend and MCP client to load the updated schemas.
+The result cache is on by default; set `BEAR_GHIDRA_CACHE_ENABLED=false` to
+disable it. For warm sessions run
+`BEAR_GHIDRA_BACKEND=pyghidra uv run --extra pyghidra bear-server`. Use a
+project directory owned by the server user, with no group or world write access
+and no symlink at its root.
 
 ## [1.5.0] - 2026-12-21
 

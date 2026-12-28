@@ -82,6 +82,7 @@ def test_offline_startup_registers_tools_without_http_or_sleep(monkeypatch, http
 def test_all_tools_advertise_effects_without_backend(server, http):
     async def inspect_tools():
         async with Client(server) as client:
+            assert client.initialize_result.serverInfo.version == bear_mcp.VERSION
             return {tool.name: tool.annotations for tool in await client.list_tools()}
 
     annotations = asyncio.run(inspect_tools())

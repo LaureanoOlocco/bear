@@ -193,7 +193,7 @@ class BearClient:
 
 def setup_mcp_server(bear_client: BearClient) -> FastMCP:
     """Set up the MCP server with Binary Analysis & Reverse Engineering tools"""
-    mcp = FastMCP("bear-mcp")
+    mcp = FastMCP("bear-mcp", version=VERSION)
 
     # ============================================================================
     # CORE BINARY ANALYSIS TOOLS
@@ -253,9 +253,9 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
         logger.info(f"Starting GDB-PEDA analysis: {binary or f'PID {attach_pid}' or core_file}")
         result = bear_client.safe_post("api/tools/gdb-peda", data)
         if result.get("success"):
-            logger.info(f"GDB-PEDA analysis completed")
+            logger.info("GDB-PEDA analysis completed")
         else:
-            logger.error(f"GDB-PEDA analysis failed")
+            logger.error("GDB-PEDA analysis failed")
         return result
 
     @mcp.tool(annotations=UNRESTRICTED)
@@ -284,9 +284,9 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
         logger.info(f"Starting GDB-GEF analysis: {binary or f'PID {attach_pid}' or core_file}")
         result = bear_client.safe_post("api/tools/gdb-gef", data)
         if result.get("success"):
-            logger.info(f"GDB-GEF analysis completed")
+            logger.info("GDB-GEF analysis completed")
         else:
-            logger.error(f"GDB-GEF analysis failed")
+            logger.error("GDB-GEF analysis failed")
         return result
 
     @mcp.tool(annotations=UNRESTRICTED)
@@ -844,9 +844,9 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
         logger.info(f"Starting Ropper analysis: {binary}")
         result = bear_client.safe_post("api/tools/ropper", data)
         if result.get("success"):
-            logger.info(f"Ropper analysis completed")
+            logger.info("Ropper analysis completed")
         else:
-            logger.error(f"Ropper analysis failed")
+            logger.error("Ropper analysis failed")
         return result
 
     @mcp.tool(annotations=UNRESTRICTED)
@@ -870,9 +870,9 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
         logger.info(f"Starting one_gadget analysis: {libc_path}")
         result = bear_client.safe_post("api/tools/one-gadget", data)
         if result.get("success"):
-            logger.info(f"one_gadget analysis completed")
+            logger.info("one_gadget analysis completed")
         else:
-            logger.error(f"one_gadget analysis failed")
+            logger.error("one_gadget analysis failed")
         return result
 
     @mcp.tool(annotations=UNRESTRICTED)
@@ -904,9 +904,9 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
         logger.info(f"Starting Pwntools exploit: {exploit_type}")
         result = bear_client.safe_post("api/tools/pwntools", data)
         if result.get("success"):
-            logger.info(f"Pwntools exploit completed")
+            logger.info("Pwntools exploit completed")
         else:
-            logger.error(f"Pwntools exploit failed")
+            logger.error("Pwntools exploit failed")
         return result
 
     @mcp.tool(annotations=UNRESTRICTED)
@@ -964,9 +964,9 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
         logger.info(f"Starting pwninit setup: {binary}")
         result = bear_client.safe_post("api/tools/pwninit", data)
         if result.get("success"):
-            logger.info(f"pwninit setup completed")
+            logger.info("pwninit setup completed")
         else:
-            logger.error(f"pwninit setup failed")
+            logger.error("pwninit setup failed")
         return result
 
     @mcp.tool(annotations=LOCAL_CHANGE)
@@ -995,9 +995,9 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
         logger.info(f"Generating {payload_type} payload: {size} bytes")
         result = bear_client.safe_post("api/payloads/generate", data)
         if result.get("success"):
-            logger.info(f"Payload generated successfully")
+            logger.info("Payload generated successfully")
         else:
-            logger.error(f"Failed to generate payload")
+            logger.error("Failed to generate payload")
         return result
 
     # ============================================================================
@@ -1258,9 +1258,9 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
         logger.info(f"Executing Python script in env {env_name}")
         result = bear_client.safe_post("api/python/execute", data)
         if result.get("success"):
-            logger.info(f"Python script executed successfully")
+            logger.info("Python script executed successfully")
         else:
-            logger.error(f"Python script execution failed")
+            logger.error("Python script execution failed")
         return result
 
     # ============================================================================
@@ -1275,7 +1275,7 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
         Returns:
             Server health information with tool availability
         """
-        logger.info(f"Checking BEAR server health")
+        logger.info("Checking BEAR server health")
         result = bear_client.check_health(verbose=True)
         if result.get("status") == "healthy":
             logger.info(f"Server is healthy - {result.get('total_tools_available', 0)} tools available")
@@ -1291,7 +1291,7 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
         Returns:
             Cache performance statistics
         """
-        logger.info(f"Getting cache statistics")
+        logger.info("Getting cache statistics")
         result = bear_client.safe_get("api/cache/stats")
         if "hit_rate" in result:
             logger.info(f"Cache hit rate: {result.get('hit_rate', 'unknown')}")
@@ -1305,23 +1305,23 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
         Returns:
             Cache clear operation results
         """
-        logger.info(f"Clearing server cache")
+        logger.info("Clearing server cache")
         result = bear_client.safe_post("api/cache/clear", {})
         if result.get("success"):
-            logger.info(f"Cache cleared successfully")
+            logger.info("Cache cleared successfully")
         else:
-            logger.error(f"Failed to clear cache")
+            logger.error("Failed to clear cache")
         return result
 
     @mcp.tool(annotations=READ_ONLY)
     def get_telemetry() -> Dict[str, Any]:
         """
-        Get system telemetry from the server.
+        Get system telemetry, Ghidra session counts and rolling P50/P95 latency by operation.
 
         Returns:
             System performance and usage telemetry
         """
-        logger.info(f"Getting system telemetry")
+        logger.info("Getting system telemetry")
         result = bear_client.safe_get("api/telemetry")
         if "commands_executed" in result:
             logger.info(f"Commands executed: {result.get('commands_executed', 0)}")
@@ -1359,7 +1359,7 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
                 execution_time = result.get("execution_time", 0)
                 logger.info(f"Command completed successfully in {execution_time:.2f}s")
             else:
-                logger.warning(f"Command completed with errors")
+                logger.warning("Command completed with errors")
 
             return result
         except Exception as e:

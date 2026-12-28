@@ -20,7 +20,10 @@ import ghidra.program.model.listing.Function;
 import ghidra.program.model.listing.FunctionIterator;
 import ghidra.program.model.listing.FunctionManager;
 import ghidra.program.model.address.Address;
-import ghidra.util.task.TaskMonitor;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
 
 public class DecompileFunction extends GhidraScript {
 
@@ -38,7 +41,7 @@ public class DecompileFunction extends GhidraScript {
         }
     }
 
-    private void emitResults() {
+    private void emitResults() throws Exception {
         String[] args = getScriptArgs();
         String target = (args != null && args.length > 0) ? args[0].trim() : "all";
 
@@ -53,9 +56,10 @@ public class DecompileFunction extends GhidraScript {
         json.append("  \"functions\": [\n");
 
         if (target.equals("batch") && args.length > 1) {
+            Map<String, Function> matches = resolveTargets(fm, args, 1);
             for (int i = 1; i < args.length && !monitor.isCancelled(); i++) {
                 String item = args[i].trim();
-                Function function = resolveFunction(fm, item);
+                Function function = matches.get(item);
                 if (i > 1) json.append(",\n");
                 json.append(function == null
                         ? "{\"error\":\"Function not found\",\"target\":\"" + escapeJson(item) + "\"}"
@@ -71,7 +75,7 @@ public class DecompileFunction extends GhidraScript {
                 first = false;
             }
         } else {
-            Function func = resolveFunction(fm, target);
+            Function func = resolveTargets(fm, args, 0).get(target);
             if (func != null) {
                 json.append(decompileFunction(func));
             } else {
@@ -86,6 +90,7 @@ public class DecompileFunction extends GhidraScript {
             }
         }
 
+        monitor.checkCancelled();
         json.append("\n  ]\n");
         json.append("}\n");
         json.append("===BEAR_JSON_END===");
@@ -97,12 +102,31 @@ public class DecompileFunction extends GhidraScript {
         return target.startsWith("0x") || target.startsWith("0X") || isHexString(target);
     }
 
-    private Function resolveFunction(FunctionManager fm, String target) {
-        if (!isAddress(target)) return findFunctionByName(target);
-        Address address = parseAddr(target);
-        if (address == null) return null;
-        Function function = fm.getFunctionAt(address);
-        return function != null ? function : fm.getFunctionContaining(address);
+    private Map<String, Function> resolveTargets(FunctionManager fm, String[] args, int first) throws Exception {
+        Map<String, Function> matches = new HashMap<>();
+        Set<String> names = new HashSet<>();
+        for (int i = first; i < args.length; i++) {
+            String target = args[i].trim();
+            Address address = isAddress(target) ? parseAddr(target) : null;
+            Function function = address == null ? null : fm.getFunctionContaining(address);
+            if (function != null) {
+                matches.put(target, function);
+            } else if (!target.startsWith("0x") && !target.startsWith("0X")) {
+                // Some real names (e.g. add0) also parse as bare hexadecimal.
+                names.add(target);
+            }
+        }
+        // Preserve the first match in address order with at most one scan per batch.
+        if (!names.isEmpty()) {
+            FunctionIterator functions = fm.getFunctions(true);
+            while (!names.isEmpty() && functions.hasNext()) {
+                monitor.checkCancelled();
+                Function function = functions.next();
+                String name = function.getName();
+                if (names.remove(name)) matches.put(name, function);
+            }
+        }
+        return matches;
     }
 
     private String decompileFunction(Function func) {
@@ -133,18 +157,6 @@ public class DecompileFunction extends GhidraScript {
         sb.append("    }");
 
         return sb.toString();
-    }
-
-    private Function findFunctionByName(String name) {
-        FunctionManager fm = currentProgram.getFunctionManager();
-        FunctionIterator functions = fm.getFunctions(true);
-        while (functions.hasNext()) {
-            Function func = functions.next();
-            if (func.getName().equals(name)) {
-                return func;
-            }
-        }
-        return null;
     }
 
     private Address parseAddr(String addrStr) {

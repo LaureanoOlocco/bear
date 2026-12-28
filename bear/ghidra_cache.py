@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import sqlite3
+import threading
 from pathlib import Path
 
 from diskcache import Cache, Timeout
@@ -13,6 +14,7 @@ from bear.files import private_directory
 
 logger = logging.getLogger(__name__)
 MAX_ENTRY_BYTES = 4 * 1024 * 1024
+CACHE_ERRORS = (OSError, Timeout, sqlite3.Error, ValueError)
 
 
 def cache_enabled() -> bool:
@@ -28,7 +30,10 @@ def successful_inspection(result: dict) -> bool:
     if result.get("success") is not True or result.get("partial") or result.get("truncated"):
         return False
     payload = result.get("decompiled", result.get("disassembled", result))
-    return not payload.get("error") and not any(f.get("error") for f in payload.get("functions", []))
+    if not isinstance(payload, dict) or payload.get("error"):
+        return False
+    rows = payload.get("functions", [])
+    return isinstance(rows, list) and all(isinstance(row, dict) and not row.get("error") for row in rows)
 
 
 class ResultCache:
@@ -38,10 +43,16 @@ class ResultCache:
         self.directory = directory
         self.ttl = ttl
         self.size_limit = size_limit
+        self._store: Cache | None = None
+        self._init_lock = threading.Lock()
 
     def _open(self) -> Cache:
         path = private_directory(str(self.directory))
-        return Cache(str(path), timeout=0.2, size_limit=self.size_limit, statistics=True)
+        # Initialize the schema once. Diskcache manages SQLite connections per thread.
+        with self._init_lock:
+            if self._store is None:
+                self._store = Cache(str(path), timeout=0.2, size_limit=self.size_limit, statistics=True)
+            return self._store
 
     def get(self, key: str) -> dict | None:
         try:
@@ -51,7 +62,7 @@ class ResultCache:
                     result = json.loads(raw)
                     if isinstance(result, dict) and successful_inspection(result):
                         return result
-        except (OSError, Timeout, sqlite3.Error, ValueError, AttributeError, TypeError, RecursionError):
+        except (*CACHE_ERRORS, TypeError, RecursionError):
             logger.warning("Could not read Ghidra result cache")
         return None
 
@@ -66,15 +77,18 @@ class ResultCache:
         try:
             with self._open() as store:
                 store.set(key, bytes(encoded), expire=self.ttl)
-        except (OSError, Timeout, sqlite3.Error, ValueError):
+        except CACHE_ERRORS:
             logger.warning("Could not write Ghidra result cache")
 
     def stats(self) -> dict:
-        with self._open() as store:
-            hits, misses = store.stats()
-            return {"enabled": cache_enabled(), "hits": hits, "misses": misses,
-                    "size": len(store), "volume_bytes": store.volume(),
-                    "size_limit_bytes": self.size_limit, "ttl_seconds": self.ttl}
+        try:
+            with self._open() as store:
+                hits, misses = store.stats()
+                return {"enabled": cache_enabled(), "hits": hits, "misses": misses,
+                        "size": len(store), "volume_bytes": store.volume(),
+                        "size_limit_bytes": self.size_limit, "ttl_seconds": self.ttl}
+        except CACHE_ERRORS:
+            return {"enabled": cache_enabled(), "error": "Ghidra result cache unavailable"}
 
     def clear(self) -> None:
         with self._open() as store:

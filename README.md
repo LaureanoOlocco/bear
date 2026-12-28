@@ -1,6 +1,6 @@
 <div align="center">
 
-# BEAR v1.5
+# BEAR v2.0.0
 ### Binary Exploitation & Automated Reversing
 
 [![Python](https://img.shields.io/badge/Python-3.10--3.13-3776AB.svg?logo=python&logoColor=white)](https://www.python.org/)
@@ -19,6 +19,10 @@ BEAR (Binary Exploitation & Automated Reversing) is an MCP (Model Context Protoc
 
 The API backend is built with FastAPI and Pydantic, while the MCP layer uses standalone FastMCP.
 
+For interactive static analysis, see [paged queries and batches](#interactive-static-analysis)
+and [persistent JVMs](#optional-persistent-jvms). Upgrading from 1.5 keeps existing
+MCP tool names and request defaults. Restart both processes to load the updated schemas.
+
 ## Features
 
 - **Binary Analysis Tools** - GDB, Radare2, Ghidra decompile/disassembly/functions/xrefs/callgraph, Binwalk, Checksec
@@ -35,7 +39,7 @@ The API backend is built with FastAPI and Pydantic, while the MCP layer uses sta
 
 ```bash
 # Clone the repository
-git clone https://github.com/your-username/bear.git
+git clone https://github.com/LaureanoOlocco/bear.git
 cd bear
 
 # Install dependencies with uv
@@ -177,6 +181,13 @@ excluded. `GET /api/cache/stats` includes a `ghidra` section; `POST /api/cache/c
 clears both caches. Keep the cache directory private: it can contain pseudocode
 and local paths. Disabling caching does not delete previous entries.
 
+Use MCP `get_telemetry` or `GET /api/telemetry` to check `ghidra.sessions`
+(active, busy and capacity) and `ghidra.inspections`. Each operation reports
+the most recent 256 completed calls per phase: initial import, repeated headless,
+worker startup, warm PyGhidra and cache hits. Each row shows the sample count,
+failures, median and P95 latency in milliseconds, including lock wait and file
+verification. These in-memory windows reset when the server restarts.
+
 ### Optional persistent JVMs
 
 Tested with Ghidra 12.1, PyGhidra 3.1.0 and Python 3.13 on Linux. Run the
@@ -205,7 +216,7 @@ those only while BEAR and all workers are stopped. Restart with
 From the repo root on Linux x86-64 with GCC and GNU ld (including `i386pep`):
 
 ```bash
-uv run --extra pyghidra python -m benchmarks.ghidra --pyghidra --sizes 8 128 --repeats 3
+uv run --extra pyghidra python -m benchmarks.ghidra --pyghidra --sizes 8 128 --repeats 3 --check-speedup
 ```
 
 The benchmark builds benign arithmetic ELF and PE fixtures in temporary
@@ -220,6 +231,35 @@ exclude MCP/network overhead; JSON serialization is measured separately. Startup
 and analysis fields depend on the Ghidra log format. Peak RSS and CPU are
 sampled across the process tree every 50 ms; short requests can lack CPU samples.
 Increase `--repeats` for meaningful tail percentiles.
+`--check-speedup` requires at least three repeats and fails if a warm or cached
+median is as slow as or slower than the headless median for that fixture and
+operation. JSON output is still written on a timing regression.
+
+Example: single-function decompilation on Linux x86-64 with Ghidra 12.1,
+PyGhidra 3.1.0 and Python 3.13.13 (`--sizes 1024 --repeats 3`). Each value
+is a median for one generated fixture. These samples illustrate the cost
+of repeated queries on small arithmetic functions.
+
+| Format | Headless, analyzed project | Warm PyGhidra | Cache hit |
+|---|---:|---:|---:|
+| ELF | 6,944 ms | 258 ms | 3.02 ms |
+| PE | 6,448 ms | 245 ms | 3.05 ms |
+
+The first import and listing took 12.5 s (ELF) and 16.5 s (PE). Starting a
+worker and reopening the project for the first listing took another 8.0 s
+and 6.9 s, respectively. Larger inputs and more complex functions can differ.
+
+Run the standard suite without a Ghidra installation, then enable the two
+integration tests on a machine with Ghidra and the build tools above:
+
+```bash
+uv run python -m pytest -q
+BEAR_TEST_GHIDRA=1 uv run --extra pyghidra python -m pytest -q tests/test_ghidra_integration.py
+```
+
+The integration tests run the Java scripts on generated ELF and PE files,
+compare batches across backends, verify paging and partial errors, close
+the worker and repeat a cached query through FastMCP and the in-process API.
 
 ### Bounded Analysis
 
@@ -319,8 +359,11 @@ resource and batches to 256 MiB total; explicit limits are capped by the schema.
 | `BEAR_GHIDRA_IDLE_TIMEOUT` | `900` | Idle seconds before snapshot removal |
 | `BEAR_GHIDRA_HEAP_MB` | `1024` | Maximum Java heap per PyGhidra JVM in MiB |
 
-Ghidra project paths must not contain hidden (`.name`) components. Artifact and
-project retention is manual: stop BEAR and clear artifacts together with command
+Ghidra project paths must not contain hidden (`.name`) components. Use a real
+directory owned by the BEAR user and inaccessible to other users (`0700`).
+BEAR rejects a symlink at the root and group- or world-writable project roots
+or per-binary directories. Artifact and project retention is manual: stop
+BEAR and clear artifacts together with command
 caches when old handles are no longer needed. Projects may be removed while BEAR
 is stopped to reclaim disk; subsequent calls reanalyze. No total disk quota or
 automatic project eviction is implemented. Task state is in-memory, does not
@@ -339,12 +382,16 @@ succeeded: inspect the response's `success` field.
 bear/
   server.py          # FastAPI backend
   mcp.py             # FastMCP server wrapper
+  tasks.py           # Async queue, progress, cancellation and task routes
+  command_cache.py   # Disk-backed command cache
+  telemetry.py       # Command counters and rolling inspection latencies
   config.py          # Access and timeout settings
   files.py           # Directory-relative file operations
   models.py          # Pydantic request models
   analysis.py        # Bounded native analysis and PE resources
   artifacts.py       # Lossless paged outputs
   ghidra.py          # Persistent project lifecycle and locking
+  ghidra_service.py  # Launcher discovery and backend selection
   ghidra_backend.py  # Inspection identity and output parsing
   ghidra_cache.py    # Verified result cache
   ghidra_sessions.py # Persistent worker lifecycle
@@ -353,6 +400,10 @@ bear/
   ghidra_scripts/    # Ghidra headless Java scripts
 tests/
   test_bear_server.py
+  test_ghidra_sessions.py
+  test_ghidra_integration.py
+benchmarks/
+  ghidra.py          # Generated ELF/PE fixtures and performance checks
 ```
 
 ---

@@ -10,7 +10,7 @@
         "--server",
         "http://127.0.0.1:8888"
       ],
-      "description": "BEAR v1.5 - Binary Exploitation & Automated Reversing MCP Server",
+      "description": "BEAR v2.0.0 - Binary Exploitation & Automated Reversing MCP Server",
       "timeout": 300,
       "alwaysAllow": []
     }

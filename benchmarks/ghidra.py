@@ -3,9 +3,8 @@
 import argparse
 import json
 import logging
-import math
 import os
-import statistics
+import platform
 import subprocess
 import tempfile
 import threading
@@ -14,6 +13,9 @@ from collections import defaultdict
 from pathlib import Path
 
 import psutil
+
+from bear import __version__
+from bear.telemetry import percentiles
 
 
 def fixture(root: Path, size: int, fmt: str) -> Path:
@@ -70,6 +72,12 @@ def measure(binary: Path, backend: str, phase: str, query: tuple, rows: list[dic
             raise RuntimeError(f"{metrics}: {result.get('error')}")
         if (metrics["cache"] == "hit") != (phase == "hit"):
             raise RuntimeError(f"Unexpected cache status: {metrics}")
+        if metrics["project_reused"] != (phase != "import"):
+            raise RuntimeError(f"Unexpected project reuse: {metrics}")
+        if phase != "hit" and metrics.get("backend") != backend:
+            raise RuntimeError(f"Unexpected backend: {metrics}")
+        if ("jvm_ms" in metrics) != (phase == "worker_start"):
+            raise RuntimeError(f"Unexpected JVM startup: {metrics}")
         start = time.monotonic()
         metrics["json_bytes"] = len(json.dumps(result, separators=(",", ":")).encode())
         metrics["serialization_ms"] = round((time.monotonic() - start) * 1000, 3)
@@ -88,9 +96,8 @@ def benchmark(binary: Path, repeats: int, pyghidra: bool, rows: list[dict]) -> N
              ("xrefs", "InspectBinary.java", "xrefs", [target, "to", "address"])]
     reference = {"functions": cold}
     for backend in (["headless", "pyghidra"] if pyghidra else ["headless"]):
-        if backend == "pyghidra":
-            if measure(binary, backend, "worker_start", listing, rows) != cold:
-                raise RuntimeError("Function lists differ across backends")
+        if backend == "pyghidra" and measure(binary, backend, "worker_start", listing, rows) != cold:
+            raise RuntimeError("Function lists differ across backends")
         for query in cases:
             for _ in range(repeats):
                 result = measure(binary, backend, backend, query, rows)
@@ -106,20 +113,36 @@ def summarize(rows: list[dict]) -> list[dict]:
     groups = defaultdict(list)
     for row in rows:
         groups[row["fixture"], row["phase"], row["mode"]].append(row["elapsed_ms"])
-    return [{"fixture": name, "phase": phase, "mode": mode, "n": len(times),
-             "p50_ms": statistics.median(times), "p95_ms": sorted(times)[math.ceil(len(times) * 0.95) - 1]}
+    return [{"fixture": name, "phase": phase, "mode": mode, **percentiles(times)}
             for (name, phase, mode), times in groups.items()]
+
+
+def regressions(summary: list[dict]) -> list[str]:
+    """Compare like queries on the same machine, excluding cold starts."""
+    reference = {(row["fixture"], row["mode"]): row["p50_ms"]
+                 for row in summary if row["phase"] == "headless"}
+    failures = []
+    for row in summary:
+        if row["phase"] in {"pyghidra", "hit"}:
+            key = row["fixture"], row["mode"]
+            if row["p50_ms"] >= reference[key]:
+                failures.append(f"{key[0]} {key[1]}: {row['phase']} median >= headless median")
+    return failures
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pyghidra", action="store_true", help="also verify warm-worker parity")
+    parser.add_argument("--check-speedup", action="store_true",
+                        help="fail if warm or cached medians do not improve on repeated headless calls")
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--sizes", nargs="+", type=int, default=[8, 128])
     parser.add_argument("--formats", nargs="+", choices=["elf", "pe"], default=["elf", "pe"])
     args = parser.parse_args()
     if args.repeats < 1 or not all(1 <= size <= 10000 for size in args.sizes):
         parser.error("repeats must be positive; fixture sizes must be 1..10000")
+    if args.check_speedup and args.repeats < 3:
+        parser.error("--check-speedup requires at least 3 repeats")
     logging.basicConfig(level=logging.WARNING)
     rows = []
     with tempfile.TemporaryDirectory(prefix="bear-bench-") as tmp:
@@ -128,13 +151,18 @@ def main() -> None:
             os.environ["BEAR_" + key] = str(root / key)
         from bear.server import ghidra_sessions
 
-        for size in args.sizes:
-            for fmt in args.formats:
+        for size in dict.fromkeys(args.sizes):
+            for fmt in dict.fromkeys(args.formats):
                 try:
                     benchmark(fixture(root, size, fmt), args.repeats, args.pyghidra, rows)
                 finally:
                     ghidra_sessions.close()
-    print(json.dumps({"summary": summarize(rows), "runs": rows}, indent=2))
+    summary = summarize(rows)
+    failures = regressions(summary)
+    print(json.dumps({"bear": __version__, "python": platform.python_version(), "machine": platform.machine(),
+                      "summary": summary, "regressions": failures, "runs": rows}, indent=2))
+    if args.check_speedup and failures:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 """Bounded PyGhidra subprocesses. A JVM owns a disposable project snapshot."""
 
 import json
+import math
 import os
 import signal
 import socket
@@ -9,11 +10,13 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Callable
 
 from bear.artifacts import DEFAULT_MAX_OUTPUT_BYTES
 from bear.ghidra_backend import Inspection, parse_output
+
+TIMINGS = {"jvm_ms", "open_snapshot_ms", "script_ms"}
 
 
 class Worker:
@@ -22,8 +25,8 @@ class Worker:
         self.timer: threading.Timer | None = None
         self.directory = tempfile.TemporaryDirectory(dir=project.parent, prefix="session-")
         snapshot = Path(self.directory.name) / "snapshot"
-        self.channel, child = socket.socketpair()
         try:
+            self.channel, child = socket.socketpair()
             with child:
                 self.process = subprocess.Popen(
                     [sys.executable, "-m", "bear.ghidra_worker", str(child.fileno()),
@@ -34,7 +37,8 @@ class Worker:
                     env={k: v for k, v in os.environ.items() if k != "BEAR_API_TOKEN"},
                 )
         except BaseException:
-            self.channel.close()
+            if hasattr(self, "channel"):
+                self.channel.close()
             self.directory.cleanup()
             raise
 
@@ -45,16 +49,18 @@ class Worker:
         try:
             self.process.wait(timeout=0.5)
         except subprocess.TimeoutExpired:
-            try:
-                os.killpg(self.process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            self.process.wait(timeout=5)
+            pass
+        # A crashed JVM can leave its native decompiler in the process group.
+        try:
+            os.killpg(self.process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        self.process.wait(timeout=5)
         self.directory.cleanup()
 
     def inspect(self, request: Inspection, check: Callable[[], None], metrics: dict) -> dict:
         limit = int(os.getenv("BEAR_MAX_OUTPUT_BYTES", DEFAULT_MAX_OUTPUT_BYTES))
-        message = json.dumps([request.script, request.args, limit]).encode() + b"\n"
+        message = json.dumps([request.script, request.args, limit], ensure_ascii=False).encode() + b"\n"
         if len(message) > 65536:
             raise ValueError("Ghidra inspection arguments exceed 64 KiB")
         start = time.monotonic()
@@ -68,7 +74,7 @@ class Worker:
                 raise TimeoutError("PyGhidra inspection timed out")
             try:
                 chunk = self.channel.recv(65536)
-            except socket.timeout:
+            except TimeoutError:
                 continue
             if not chunk:
                 raise ConnectionError("PyGhidra worker stopped")
@@ -89,6 +95,9 @@ class Worker:
                 size, timings = reply
                 if type(size) is not int or not 0 <= size <= limit:
                     raise ValueError("Invalid PyGhidra result size")
+                if any(key not in TIMINGS or type(value) not in (float, int) or not 0 <= value < math.inf
+                       for key, value in timings.items()):
+                    raise ValueError("Invalid PyGhidra timings")
                 metrics.update(timings)
         if len(buffer) != size:
             raise ValueError("Unexpected data after PyGhidra result")
@@ -110,6 +119,13 @@ class SessionPool:
         self.heap_mb = heap_mb
         self._workers: dict[tuple[Path, str], Worker] = {}
         self._condition = threading.Condition()
+        self._closing = False
+        self._generation = 0
+
+    def stats(self) -> dict:
+        with self._condition:
+            return {"capacity": self.capacity, "active": len(self._workers),
+                    "busy": sum(worker.busy for worker in self._workers.values())}
 
     def _expire(self, key: tuple[Path, str], worker: Worker) -> None:
         with self._condition:
@@ -119,8 +135,11 @@ class SessionPool:
 
     def _acquire(self, key: tuple[Path, str], launcher: Path, check: Callable[[], None]) -> Worker:
         with self._condition:
+            generation = self._generation
             while True:
                 check()
+                if self._closing or generation != self._generation:
+                    raise ConnectionError("PyGhidra session pool is stopping")
                 worker = self._workers.get(key)
                 if worker is not None and not worker.busy:
                     if worker.process.poll() is None:
@@ -145,18 +164,23 @@ class SessionPool:
     def inspect(self, launcher: Path, project: Path, scripts_id: str, request: Inspection,
                 check: Callable[[], None], metrics: dict) -> dict:
         key = (project, scripts_id)
-        worker = self._acquire(key, launcher, check)
+        start = time.monotonic()
+        try:
+            worker = self._acquire(key, launcher, check)
+        except OSError:
+            return {"success": False, "error": "PyGhidra session unavailable"}
+        metrics["session_wait_ms"] = round((time.monotonic() - start) * 1000, 3)
         healthy = False
         try:
             result = worker.inspect(request, check, metrics)
             healthy = True
             return result
-        except (ValueError, OSError) as exc:
+        except (ValueError, OSError, RecursionError) as exc:
             return {"success": False, "error": str(exc), "timed_out": isinstance(exc, TimeoutError)}
         finally:
             with self._condition:
                 worker.busy = False
-                if not healthy:
+                if not healthy or self._closing:
                     self._workers.pop(key).close()
                 else:
                     worker.timer = threading.Timer(self.idle_seconds, self._expire, (key, worker))
@@ -166,7 +190,20 @@ class SessionPool:
 
     def close(self) -> None:
         with self._condition:
-            while any(w.busy for w in self._workers.values()):
-                self._condition.wait(0.1)
-            while self._workers:
-                self._workers.popitem()[1].close()
+            self._closing = True
+            self._generation += 1
+            try:
+                for worker in self._workers.values():
+                    if worker.busy:
+                        try:
+                            worker.channel.shutdown(socket.SHUT_RDWR)
+                        except OSError:
+                            pass  # Already disconnected.
+                self._condition.notify_all()
+                while any(w.busy for w in self._workers.values()):
+                    self._condition.wait(0.1)
+                while self._workers:
+                    self._workers.popitem()[1].close()
+            finally:
+                self._closing = False
+                self._condition.notify_all()

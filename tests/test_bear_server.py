@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 from hypothesis import example, given, strategies as st
 
 import bear.server as bear_server
+from bear import tasks
 from bear.server import app
 
 
@@ -92,6 +93,7 @@ class TestHealthEndpoints:
         assert response.status_code == 200
         data = response.json()
         assert data['status'] == 'healthy'
+        assert data['version'] == app.version == bear_server.VERSION
         assert data["total_tools_count"] == len(data["tools_status"])
         assert data["total_tools_available"] == sum(data["tools_status"].values())
 
@@ -116,6 +118,41 @@ class TestHealthEndpoints:
         assert response.status_code == 200
         data = response.json()
         assert isinstance(data, dict)
+
+    @given(st.lists(st.integers(min_value=0), min_size=1))
+    @example(list(range(1, 21)))
+    def test_nearest_rank_percentile(self, times):
+        from bear.telemetry import percentiles
+
+        result = percentiles(times)
+        p95 = result["p95_ms"]
+        assert result["n"] == len(times)
+        assert 100 * sum(t < p95 for t in times) < 95 * len(times)
+        assert 100 * sum(t <= p95 for t in times) >= 95 * len(times)
+
+    def test_metrics_do_not_mix_import_warmup_and_hits(self, client, monkeypatch):
+        from bear.telemetry import WINDOW, TelemetryCollector
+
+        collector = TelemetryCollector()
+        monkeypatch.setattr(bear_server, "telemetry", collector)
+        sample = {"elapsed_ms": 42, "project_reused": True, "backend": "pyghidra"}
+        collector.record_inspection("functions", {**sample, "jvm_ms": 20}, True)
+        collector.record_inspection("functions", {**sample, "project_reused": False}, True)
+        collector.record_inspection("functions", {**sample, "cache": "hit"}, True)
+        collector.record_inspection("functions", {**sample, "elapsed_ms": 1000}, False)
+        for _ in range(WINDOW):
+            collector.record_inspection("functions", sample, True)
+        collector.record_inspection("decompile", sample, False)
+        data = client.get("/api/telemetry").json()["ghidra"]
+        assert data["sessions"]["busy"] == 0
+        by_stage = {(m["mode"], m["phase"]): m for m in data["inspections"]}
+        assert len(by_stage) == 5
+        assert by_stage["functions", "worker_start"]["n"] == 1
+        assert by_stage["functions", "import"]["n"] == 1
+        assert by_stage["functions", "hit"]["n"] == 1
+        assert by_stage["functions", "pyghidra"]["n"] == WINDOW
+        assert by_stage["functions", "pyghidra"]["failures"] == 0
+        assert by_stage["decompile", "pyghidra"]["failures"] == 1
 
 
 class TestFileOperations:
@@ -351,6 +388,45 @@ class TestGhidraEndpoints:
         budget.put("key", result)
         assert budget.get("key") is None
 
+    def test_unavailable_cache_does_not_prevent_inspection(self, ghidra_files, client):
+        binary, _, execute = ghidra_files
+        bear_server.ghidra_cache.directory.write_bytes(b"not a directory")
+        for _ in range(2):
+            result = client.post("/api/tools/ghidra/functions", json={"binary": str(binary)}).json()
+            assert result["success"]
+        assert execute.call_count == 2 and "-process" in execute.call_args.args[0]
+        assert client.get("/api/cache/stats").json()["ghidra"]["error"]
+
+    def test_incomplete_batch_is_not_cached(self, ghidra_files, client):
+        binary, _, execute = ghidra_files
+        params = {"binary": str(binary), "functions": ["main", "add0"]}
+        for _ in range(2):
+            result = client.post("/api/tools/ghidra/decompile", json=params).json()
+            assert not result["success"] and "Incomplete" in result["error"]
+        assert execute.call_count == 2 and bear_server.ghidra_cache.stats()["size"] == 0
+
+    @pytest.mark.parametrize("backend", ["unknown", "pyghidra"])
+    def test_invalid_backend_returns_actionable_error(self, backend, ghidra_files, client, monkeypatch):
+        binary, _, execute = ghidra_files
+        monkeypatch.setenv("BEAR_GHIDRA_BACKEND", backend)
+        with patch("importlib.util.find_spec", return_value=None):
+            result = client.post("/api/tools/ghidra/functions", json={"binary": str(binary)})
+        assert result.status_code == 400 and "pyghidra" in result.json()["error"]
+        execute.assert_not_called()
+
+    @pytest.mark.parametrize("symlink", [False, True])
+    def test_unsafe_project_root_rejected(self, ghidra_files, client, symlink):
+        binary, _, execute = ghidra_files
+        root = binary.parent / "projects"
+        if symlink:
+            root.symlink_to(binary.parent, target_is_directory=True)
+        else:
+            root.mkdir()
+            root.chmod(0o777)
+        result = client.post("/api/tools/ghidra/functions", json={"binary": str(binary)})
+        assert result.status_code == 400 and "Unsafe" in result.json()["error"]
+        execute.assert_not_called()
+
     def test_cache_roundtrip_after_async_call(self, ghidra_files, monkeypatch):
         binary, _, execute = ghidra_files
         queued = []
@@ -424,8 +500,10 @@ class TestGhidraEndpoints:
         params = {"binary": str(binary)}
         url = "/api/tools/ghidra/"
         batch = ["main", "0x1000"]
+        execute.return_value["stdout"] = execute.return_value["stdout"].replace(
+            '"functions": []', '"functions": [{"name":"main"},{"address":"1000"}]')
         result = client.post(url + "decompile", json={**params, "functions": batch}).json()
-        assert result["function"] == batch
+        assert result["success"] and result["function"] == batch
         assert execute.call_args.args[0][-3:] == ["batch", *batch]
         for invalid in ([], ["all"], ["x"] * 33, ["-import"], [" "]):
             assert client.post(url + "decompile", json={**params, "functions": invalid}).status_code == 400
@@ -725,6 +803,8 @@ INFO REPORT: Import succeeded''',
         {'success': True, 'return_code': 1},
         {'success': True, 'stdout': 'no JSON'},
         {'success': True, 'stdout': '===BEAR_JSON_START===[]===BEAR_JSON_END==='},
+        {'success': True, 'stdout': '===BEAR_JSON_START==={"functions":[1]}===BEAR_JSON_END===\n'
+                                    'REPORT: Save succeeded\nREPORT: Import succeeded'},
         {'success': True, 'stdout': '===BEAR_JSON_START==={"functions": []}===BEAR_JSON_END===\nERROR Save failed'},
     ])
     @pytest.mark.parametrize('already_ready', [False, True])
@@ -1215,15 +1295,15 @@ class TestAsyncTasks:
 
     def test_list_tasks_empty(self, client):
         """Test /api/tasks returns empty list when no tasks submitted"""
-        original = dict(bear_server.task_results)
-        bear_server.task_results.clear()
+        original = dict(tasks.task_results)
+        tasks.task_results.clear()
         response = client.get('/api/tasks')
         assert response.status_code == 200
         data = response.json()
         assert data['success'] is True
         assert data['total'] == 0
         assert data['tasks'] == []
-        bear_server.task_results.update(original)
+        tasks.task_results.update(original)
 
     def test_get_task_not_found(self, client):
         """Test GET /api/tasks/<task_id> returns 404 for unknown task"""
@@ -1242,7 +1322,7 @@ class TestAsyncTasks:
     def test_get_task_queued(self, client):
         """Test GET /api/tasks/<task_id> returns queued status"""
         task_id = 'test_task_queued_123'
-        bear_server.task_results[task_id] = {
+        tasks.task_results[task_id] = {
             'task_id': task_id, 'status': 'queued',
             'submitted_at': 1000.0, 'started_at': None,
             'completed_at': None, 'command': 'python3 /tmp/test.py', 'result': None,
@@ -1253,12 +1333,12 @@ class TestAsyncTasks:
         assert data['task_id'] == task_id
         assert data['status'] == 'queued'
         assert 'result' not in data
-        del bear_server.task_results[task_id]
+        del tasks.task_results[task_id]
 
     def test_get_task_completed(self, client):
         """Test GET /api/tasks/<task_id> returns result when completed"""
         task_id = 'test_task_done_456'
-        bear_server.task_results[task_id] = {
+        tasks.task_results[task_id] = {
             'task_id': task_id, 'status': 'completed',
             'submitted_at': 1000.0, 'started_at': 1001.0, 'completed_at': 1060.0,
             'command': 'python3 /tmp/ghidra_analysis.py',
@@ -1269,12 +1349,12 @@ class TestAsyncTasks:
         data = response.json()
         assert data['status'] == 'completed'
         assert data['result']['success'] is True
-        del bear_server.task_results[task_id]
+        del tasks.task_results[task_id]
 
     def test_cancel_completed_task_fails(self, client):
         """Test that cancelling a completed task returns 400"""
         task_id = 'test_task_cancel_789'
-        bear_server.task_results[task_id] = {
+        tasks.task_results[task_id] = {
             'task_id': task_id, 'status': 'completed',
             'submitted_at': 1000.0, 'started_at': 1001.0, 'completed_at': 1060.0,
             'command': 'python3 /tmp/test.py', 'result': {'success': True},
@@ -1283,12 +1363,12 @@ class TestAsyncTasks:
         assert response.status_code == 400
         data = response.json()
         assert data['success'] is False
-        del bear_server.task_results[task_id]
+        del tasks.task_results[task_id]
 
     def test_list_tasks_with_entries(self, client):
         """Test /api/tasks lists all submitted tasks"""
         task_id = 'test_list_task_abc'
-        bear_server.task_results[task_id] = {
+        tasks.task_results[task_id] = {
             'task_id': task_id, 'status': 'running',
             'submitted_at': 1000.0, 'started_at': 1001.0,
             'completed_at': None, 'command': 'python3 /tmp/ghidra.py', 'result': None,
@@ -1299,19 +1379,16 @@ class TestAsyncTasks:
         assert data['success'] is True
         task_ids = [t['task_id'] for t in data['tasks']]
         assert task_id in task_ids
-        del bear_server.task_results[task_id]
+        del tasks.task_results[task_id]
 
 
 @pytest.fixture
 def task_client(tmp_path, monkeypatch):
-    import threading
-
     monkeypatch.setenv('BEAR_ARTIFACT_DIR', str(tmp_path / 'artifacts'))
-    monkeypatch.setattr(bear_server, 'task_results', {})
-    monkeypatch.setattr(bear_server, 'task_executor', None)
-    monkeypatch.setattr(bear_server, 'task_context', threading.local())
-    monkeypatch.setattr(bear_server, 'TASK_WORKERS', 2)
-    monkeypatch.setattr(bear_server, 'MAX_PENDING_TASKS', 10)
+    monkeypatch.setattr(tasks, 'task_results', {})
+    monkeypatch.setattr(tasks, 'task_executor', None)
+    monkeypatch.setattr(tasks, 'TASK_WORKERS', 2)
+    monkeypatch.setattr(tasks, 'MAX_PENDING_TASKS', 10)
     monkeypatch.setattr(bear_server, 'python_env_manager', bear_server.PythonEnvironmentManager(str(tmp_path / 'envs')))
     with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000)) as test_client:
         yield test_client
@@ -1378,8 +1455,8 @@ class TestTaskExecution:
     def test_cancel_queued_job_does_not_run_and_queue_is_bounded(self, task_client, monkeypatch):
         import threading
 
-        monkeypatch.setattr(bear_server, 'TASK_WORKERS', 1)
-        monkeypatch.setattr(bear_server, 'MAX_PENDING_TASKS', 2)
+        monkeypatch.setattr(tasks, 'TASK_WORKERS', 1)
+        monkeypatch.setattr(tasks, 'MAX_PENDING_TASKS', 2)
         entered, release = threading.Event(), threading.Event()
         operation = MagicMock(return_value={'success': True})
 
@@ -1405,7 +1482,7 @@ class TestTaskExecution:
         assert page['total'] == 2 and page['next_offset'] == 1
 
     def test_failed_operation_and_expired_task_history(self, task_client, monkeypatch):
-        monkeypatch.setattr(bear_server, 'MAX_TASKS', 1)
+        monkeypatch.setattr(tasks, 'MAX_TASKS', 1)
         operation = MagicMock(side_effect=ValueError('bad analysis'))
         first = bear_server.submit_task(operation, 'failure')
         result = wait_for_task(task_client, first['task_id'])

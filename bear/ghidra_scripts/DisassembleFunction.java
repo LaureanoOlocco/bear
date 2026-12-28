@@ -45,6 +45,9 @@ public class DisassembleFunction extends GhidraScript {
                     func = fm.getFunctionContaining(addr);
                 }
             }
+            if (func == null && !target.startsWith("0x") && !target.startsWith("0X")) {
+                func = findFunctionByName(target);
+            }
             if (func == null) {
                 emitError("Function not found at address: " + escapeJson(target));
                 return;
@@ -70,6 +73,7 @@ public class DisassembleFunction extends GhidraScript {
         json.append("}\n");
         json.append("===BEAR_JSON_END===");
 
+        monitor.checkCancelled();
         println(json.toString());
     }
 

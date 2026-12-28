@@ -7,9 +7,11 @@ import os
 import shutil
 import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path
-from typing import Callable, Literal
+from typing import Literal
 
+from bear.files import private_directory
 from bear.ghidra_cache import ResultCache, result_key
 from bear.models import GhidraRequest
 
@@ -68,12 +70,12 @@ def run_project(binary: str, headless: str, operation: Callable[[Path, bool], di
     # Ghidra rejects hidden components anywhere in a project path, so BEAR's
     # usual .bear_cache (or ~/.cache) cannot hold these projects.
     root = Path(os.environ.get("BEAR_GHIDRA_PROJECT_DIR",
-                               f"/var/tmp/bear_ghidra_projects_{os.getuid()}")).expanduser().resolve()
-    if any(part.startswith(".") for part in root.parts):
+                               f"/var/tmp/bear_ghidra_projects_{os.getuid()}")).expanduser().absolute()
+    if any(part.startswith(".") for part in root.resolve().parts):
         raise ValueError("BEAR_GHIDRA_PROJECT_DIR must not contain hidden path components")
-    root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    bucket = root / hashlib.sha256(os.fsencode(binary_path)).hexdigest()
-    bucket.mkdir(parents=True, exist_ok=True)
+    root.parent.mkdir(parents=True, exist_ok=True)
+    root = private_directory(str(root)).resolve()
+    bucket = private_directory(str(root / hashlib.sha256(os.fsencode(binary_path)).hexdigest()))
     progress(stage="waiting_for_project", binary=binary)
     start = time.monotonic()
     with (bucket / "project.lock").open("a+b") as lock:
@@ -103,7 +105,7 @@ def run_project(binary: str, headless: str, operation: Callable[[Path, bool], di
         valid_generation = (isinstance(generation, str) and len(generation) == 32
                             and all(c in "0123456789abcdef" for c in generation))
         project = bucket / ("project-" + generation) if valid_generation else bucket
-        reuse = (valid_generation and saved.get("fingerprint") == expected
+        reuse = (valid_generation and saved.get("fingerprint") == expected and not project.is_symlink()
                  and (project / "bear_project.gpr").is_file()
                  and (project / "bear_project.rep").is_dir())
         metrics["project_reused"] = reuse

@@ -635,7 +635,7 @@ def run_resource_batch(params: ResourceBatchRequest, *, update_progress: Callabl
 
 @router.post("/api/tools/pe/resources/batch")
 def batch_resources(params: ResourceBatchRequest):
-    from bear.server import check_task_cancelled, submit_task, update_task_progress
+    from bear.tasks import check_task_cancelled, submit_task, update_task_progress
 
     return submit_task(lambda: run_resource_batch(
         params, update_progress=update_task_progress, check_cancelled=check_task_cancelled),

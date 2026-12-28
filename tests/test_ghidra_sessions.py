@@ -3,6 +3,7 @@
 import subprocess
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -19,6 +20,15 @@ with socket.socket(fileno=int(sys.argv[1])) as sock, sock.makefile("rb") as requ
             sys.exit(2)
         if args[-1] == "hang":
             sock.recv(1)
+            break
+        if args[-1] == "bad-metrics":
+            sock.sendall(b'[0, {"backend":"fake"}]\\n')
+            break
+        if args[-1] == "invalid-size":
+            sock.sendall(b'[true, {}]\\n')
+            break
+        if args[-1] == "incomplete":
+            sock.sendall(b'[100, {}]\\nshort')
             break
         result = {"functions": [], "token": "BEAR_API_TOKEN" in os.environ, "pid": os.getpid()}
         raw = b"===BEAR_JSON_START===" + json.dumps(result).encode() + b"===BEAR_JSON_END==="
@@ -68,9 +78,10 @@ def test_reuse_eviction_and_script_invalidation(sessions):
     assert children[-1].poll() is not None
 
 
-def test_failure_does_not_replay_and_next_request_recovers(sessions):
+@pytest.mark.parametrize("fault", ["crash", "bad-metrics", "invalid-size", "incomplete"])
+def test_failure_does_not_replay_and_next_request_recovers(sessions, fault):
     _, inspect, children = sessions
-    assert not inspect("crash")["success"]
+    assert not inspect(fault)["success"]
     assert len(children) == 1 and children[0].poll() is not None
     assert inspect()["success"] and len(children) == 2
 
@@ -105,3 +116,39 @@ def test_oversize_worker_response(sessions, monkeypatch):
     monkeypatch.setenv("BEAR_MAX_OUTPUT_BYTES", "10")
     assert not inspect()["success"]
     assert children[0].poll() is not None
+
+
+def test_shutdown_interrupts_busy_and_queued_requests(sessions):
+    pool, inspect, children = sessions
+    busy = threading.Event()
+    waiting = threading.Event()
+
+    def checking():
+        if pool.stats()["busy"]:
+            busy.set()
+
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        running = executor.submit(inspect, "hang", check=checking, timeout=10)
+        assert busy.wait(3)
+        queued = executor.submit(inspect, project="b", check=waiting.set)
+        assert waiting.wait(3)
+        assert pool.stats() == {"active": 1, "busy": 1, "capacity": 1}
+        executor.submit(pool.close).result(timeout=3)
+        assert not running.result(timeout=1)["success"]
+        assert not queued.result(timeout=1)["success"]
+    assert len(children) == 1 and children[0].poll() is not None
+    assert pool.stats()["active"] == 0
+    assert inspect()["success"]
+
+
+def test_worker_startup_error_leaves_capacity_free(sessions, monkeypatch):
+    pool, inspect, _ = sessions
+
+    def unavailable(*args, **kwargs):
+        raise OSError("resource limit")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(subprocess, "Popen", unavailable)
+        assert not inspect()["success"]
+    assert pool.stats()["active"] == 0
+    assert inspect()["success"]

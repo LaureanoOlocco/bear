@@ -1,0 +1,3 @@
+include CHANGELOG.md bear-mcp.json uv.lock
+include benchmarks/ghidra.py
+recursive-include tests *.py

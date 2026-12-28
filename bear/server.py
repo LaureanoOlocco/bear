@@ -24,36 +24,40 @@ Framework: FastAPI with enhanced command execution and caching
 """
 
 import argparse
+import asyncio
 import hmac
-import json
 import logging
 import os
 import shlex
+import shutil
+import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
-import hashlib
-import shutil
 import venv
-import signal
-import asyncio
-import tempfile
-import uuid
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, contextmanager
-from typing import Dict, Any, Optional
 from pathlib import Path
-from diskcache import Cache as DiskCache
+from typing import Any, Dict, Optional
+
+import uvicorn
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-import psutil
-import uvicorn
 
 from bear import __version__ as VERSION
+from bear import tasks
+from bear.analysis import router as analysis_router
+from bear.artifacts import BoundedJSONResponse, read_artifact
+from bear.command_cache import CACHE_DIR, CACHE_SIZE, CACHE_SIZE_LIMIT, CACHE_TTL, BearCache
 from bear.config import api_token, command_timeout, is_loopback, local_authority
 from bear.files import FileOperationsManager, private_directory
+from bear.ghidra import DisassembleRequest
+from bear.ghidra_backend import Inspection
+from bear.ghidra_cache import ResultCache
+from bear.ghidra_service import find_ghidra_headless, run_inspection
+from bear.ghidra_sessions import SessionPool
 from bear.models import (
     BinwalkRequest,
     ChecksecRequest,
@@ -62,10 +66,10 @@ from bear.models import (
     FileModifyRequest,
     GdbEnhancedRequest,
     GdbRequest,
+    GenericCommandRequest,
     GhidraCallgraphRequest,
     GhidraDecompileRequest,
     GhidraFunctionsRequest,
-    GenericCommandRequest,
     GhidraRequest,
     GhidraXrefsRequest,
     HexdumpRequest,
@@ -73,6 +77,7 @@ from bear.models import (
     ObjdumpRequest,
     OneGadgetRequest,
     PayloadGenerateRequest,
+    PwninitRequest,
     PwntoolsRequest,
     PythonExecuteRequest,
     PythonInstallRequest,
@@ -80,18 +85,13 @@ from bear.models import (
     ReadelfRequest,
     RopgadgetRequest,
     RopperRequest,
-    PwninitRequest,
     StringsRequest,
     TriageRequest,
     XxdRequest,
 )
+from bear.tasks import TaskCancelled, check_task_cancelled, submit_task, task_context, update_task_progress
+from bear.telemetry import TelemetryCollector
 from bear.ui import ModernVisualEngine
-from bear.artifacts import BoundedJSONResponse, bounded_result, read_artifact
-from bear.analysis import router as analysis_router
-from bear.ghidra import DisassembleRequest
-from bear.ghidra_backend import Inspection
-from bear.ghidra_cache import ResultCache, cache_enabled
-from bear.ghidra_sessions import SessionPool
 
 # ============================================================================
 # LOGGING CONFIGURATION
@@ -120,24 +120,19 @@ logging.getLogger('uvicorn.access').setLevel(logging.WARNING)
 
 @asynccontextmanager
 async def lifespan(app):
-    global task_executor
     command_timeout()  # Validate configuration even when launched directly via ASGI.
-    yield
-    with task_lock:
-        for info in task_results.values():
-            if info["status"] in ("queued", "running"):
-                info["cancel_requested"] = True
-                info["_cancel_event"].set()
-        executor, task_executor = task_executor, None
-    if executor is not None:
-        await asyncio.to_thread(executor.shutdown, wait=True)
-    await asyncio.to_thread(ghidra_sessions.close)
+    try:
+        yield
+    finally:
+        await asyncio.to_thread(tasks.shutdown)
+        await asyncio.to_thread(ghidra_sessions.close)
 
 
 API_TOKEN = api_token()
 app = FastAPI(title="BEAR", version=VERSION, lifespan=lifespan,
               default_response_class=BoundedJSONResponse)
 app.include_router(analysis_router)
+app.include_router(tasks.router)
 
 
 @app.middleware("http")
@@ -183,29 +178,13 @@ async def generic_exception_handler(request: Request, exc: Exception):
     return JSONResponse(status_code=500, content={"error": f"Server error: {exc}"})
 
 # API Configuration
-API_PORT = int(os.environ.get('BEAR_PORT', 8888))
+API_PORT = int(os.environ.get('BEAR_PORT', '8888'))
 API_HOST = os.environ.get('BEAR_HOST', '127.0.0.1')
 DEBUG_MODE = False
-
-# Command execution settings
-CACHE_SIZE = int(os.environ.get('BEAR_CACHE_SIZE', 1000))
-CACHE_TTL = int(os.environ.get('BEAR_CACHE_TTL', 3600))
-CACHE_DIR = os.environ.get('BEAR_CACHE_DIR', '.bear_cache')
-CACHE_SIZE_LIMIT = int(os.environ.get('BEAR_CACHE_SIZE_LIMIT', 1024 * 1024 * 1024))
 
 # Global process management
 active_processes: Dict[int, Dict[str, Any]] = {}
 process_lock = threading.Lock()
-
-# Async task tracking
-task_results: Dict[str, Any] = {}
-task_lock = threading.Lock()
-task_context = threading.local()
-task_executor = None
-TASK_WORKERS = max(1, int(os.environ.get("BEAR_TASK_WORKERS", 4)))
-MAX_TASKS = max(1, int(os.environ.get("BEAR_MAX_TASKS", 1000)))
-MAX_PENDING_TASKS = max(1, int(os.environ.get("BEAR_MAX_PENDING_TASKS", 100)))
-TASK_TTL = max(1, int(os.environ.get("BEAR_TASK_TTL", 86400)))
 
 
 @contextmanager
@@ -218,149 +197,14 @@ def temporary_script(content: str, suffix: str = ".txt"):
 
 
 # ============================================================================
-# CACHING SYSTEM
+# BACKEND SERVICES
 # ============================================================================
-
-class BearCache:
-    """Persistent disk-backed cache for command results."""
-
-    def __init__(self, directory: str = CACHE_DIR, max_size: int = CACHE_SIZE,
-                 ttl: int = CACHE_TTL, size_limit: int = CACHE_SIZE_LIMIT):
-        self.cache = DiskCache(directory, size_limit=size_limit)
-        self.directory = directory
-        self.max_size = max_size
-        self.ttl = ttl
-        self.lock = threading.Lock()
-        self.stats = {"hits": 0, "misses": 0, "evictions": 0}
-
-    def _fingerprint_file(self, path: str) -> Dict[str, Any]:
-        if not path or not os.path.exists(path):
-            return {"path": path, "exists": False}
-        stat = os.stat(path)
-        return {
-            "path": os.path.abspath(path),
-            "exists": True,
-            "size": stat.st_size,
-            "mtime_ns": stat.st_mtime_ns,
-        }
-
-    def _normalize_params(self, params: Dict[str, Any]) -> Dict[str, Any]:
-        normalized = dict(params or {})
-        fingerprints = {}
-        for field in ("binary", "file_path", "libc_path", "libc", "ld", "script_file"):
-            if field in normalized and normalized[field]:
-                fingerprints[field] = self._fingerprint_file(str(normalized[field]))
-        if fingerprints:
-            normalized["_file_fingerprints"] = fingerprints
-        return normalized
-
-    def _generate_key(self, command: str | list[str], params: Dict[str, Any]) -> str:
-        key_data = json.dumps({
-            "command": command,
-            "params": self._normalize_params(params),
-        }, sort_keys=True, default=str)
-        return hashlib.sha256(key_data.encode()).hexdigest()
-
-    def get(self, command: str | list[str], params: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        key = self._generate_key(command, params)
-        sentinel = object()
-        data = self.cache.get(key, default=sentinel)
-        with self.lock:
-            if data is sentinel:
-                self.stats["misses"] += 1
-                return None
-            self.stats["hits"] += 1
-        return data
-
-    def _enforce_entry_limit(self):
-        while len(self.cache) > self.max_size:
-            oldest_key = next(iter(self.cache.iterkeys()))
-            self.cache.delete(oldest_key)
-            with self.lock:
-                self.stats["evictions"] += 1
-
-    def set(self, command: str | list[str], params: Dict[str, Any], result: Dict[str, Any]):
-        key = self._generate_key(command, params)
-        self.cache.set(key, result, expire=self.ttl)
-        self._enforce_entry_limit()
-
-    def clear(self):
-        self.cache.clear()
-        with self.lock:
-            self.stats = {"hits": 0, "misses": 0, "evictions": 0}
-
-    def get_stats(self) -> Dict[str, Any]:
-        with self.lock:
-            stats = dict(self.stats)
-        total = stats["hits"] + stats["misses"]
-        hit_rate = (stats["hits"] / total * 100) if total > 0 else 0
-        return {
-            "backend": "diskcache",
-            "directory": self.directory,
-            "size": len(self.cache),
-            "max_size": self.max_size,
-            "size_limit_bytes": self.cache.size_limit,
-            "volume_bytes": self.cache.volume(),
-            "ttl_seconds": self.ttl,
-            "hit_rate": f"{hit_rate:.1f}%",
-            "hits": stats["hits"],
-            "misses": stats["misses"],
-            "evictions": stats["evictions"],
-        }
-
 
 cache = BearCache()
 ghidra_cache = ResultCache(Path(CACHE_DIR) / "ghidra-results", CACHE_TTL, CACHE_SIZE_LIMIT)
 ghidra_sessions = SessionPool(int(os.getenv("BEAR_GHIDRA_MAX_SESSIONS", "2")),
                               int(os.getenv("BEAR_GHIDRA_IDLE_TIMEOUT", "900")),
                               int(os.getenv("BEAR_GHIDRA_HEAP_MB", "1024")))
-
-
-# ============================================================================
-# TELEMETRY COLLECTOR
-# ============================================================================
-
-class TelemetryCollector:
-    """Collect system telemetry"""
-
-    def __init__(self):
-        self.stats = {
-            "commands_executed": 0,
-            "successful_commands": 0,
-            "failed_commands": 0,
-            "total_execution_time": 0.0,
-            "start_time": time.time()
-        }
-
-    def record_execution(self, success: bool, execution_time: float):
-        self.stats["commands_executed"] += 1
-        if success:
-            self.stats["successful_commands"] += 1
-        else:
-            self.stats["failed_commands"] += 1
-        self.stats["total_execution_time"] += execution_time
-
-    def get_system_metrics(self) -> Dict[str, Any]:
-        return {
-            "cpu_percent": psutil.cpu_percent(interval=None),
-            "memory_percent": psutil.virtual_memory().percent,
-            "disk_usage": psutil.disk_usage('/').percent
-        }
-
-    def get_stats(self) -> Dict[str, Any]:
-        uptime = time.time() - self.stats["start_time"]
-        total = self.stats["commands_executed"]
-        success_rate = (self.stats["successful_commands"] / total * 100) if total > 0 else 0
-        avg_time = (self.stats["total_execution_time"] / total) if total > 0 else 0
-        return {
-            "uptime_seconds": uptime,
-            "commands_executed": total,
-            "success_rate": f"{success_rate:.1f}%",
-            "average_execution_time": f"{avg_time:.2f}s",
-            "system_metrics": self.get_system_metrics()
-        }
-
-
 telemetry = TelemetryCollector()
 
 
@@ -688,98 +532,6 @@ def execute_command(command: str | list[str], use_cache: bool = True, timeout: i
     return result
 
 
-
-class TaskCancelled(Exception):
-    """Cooperative cancellation, raised only on the thread owning a task."""
-
-
-def check_task_cancelled():
-    event = getattr(task_context, "cancel_event", None)
-    if event is not None and event.is_set():
-        raise TaskCancelled()
-
-
-def update_task_progress(**fields):
-    task_id = getattr(task_context, "task_id", None)
-    if task_id is None:
-        return
-    check_task_cancelled()
-    # Bound partial results before keeping them in the in-memory task registry.
-    if "partial_results" in fields:
-        partial = bounded_result(fields["partial_results"])
-        if isinstance(partial, dict) and partial.get("truncated"):
-            fields["partial_results"] = []
-            fields["partial_results_artifact"] = partial["artifact"]
-        else:
-            fields["partial_results"] = partial
-    with task_lock:
-        info = task_results[task_id]
-        if info["status"] == "running":
-            info.update(fields, updated_at=time.time())
-
-
-def submit_task(operation, label: str) -> dict:
-    """Bound queue/history size and associate cancellation with a task, not a command."""
-    global task_executor
-    task_id = uuid.uuid4().hex
-    event = threading.Event()
-
-    def run():
-        task_context.task_id = task_id
-        task_context.cancel_event = event
-        status, result = "failed", None
-        try:
-            check_task_cancelled()
-            with task_lock:
-                task_results[task_id].update(status="running", started_at=time.time())
-            result = bounded_result(operation())
-            check_task_cancelled()
-            status = "completed" if result.get("success") else "failed"
-        except TaskCancelled:
-            status = "cancelled"
-        except Exception as exc:
-            logger.exception("Task %s (%s) failed", task_id, label)
-            result = {"success": False, "error": str(exc)[:4096]}
-        finally:
-            with task_lock:
-                # A cancellation racing with completion must not be overwritten.
-                if event.is_set():
-                    status, result = "cancelled", None
-                info = task_results[task_id]
-                info.update(status=status, stage=status, result=result, completed_at=time.time())
-                if status == "completed":
-                    info["progress_percent"] = 100.0
-                info.pop("_cancel_event", None)
-            task_context.__dict__.clear()
-            logger.info("Task task_id=%s operation=%s status=%s", task_id, label, status)
-
-    with task_lock:
-        now = time.time()
-        finished = sorted((key for key, info in task_results.items()
-                           if info["status"] in ("completed", "failed", "cancelled")),
-                          key=lambda key: task_results[key]["completed_at"] or 0)
-        for key in finished:
-            if len(task_results) >= MAX_TASKS or now - (task_results[key]["completed_at"] or 0) > TASK_TTL:
-                del task_results[key]
-        active = sum(info["status"] in ("queued", "running") for info in task_results.values())
-        if active >= MAX_PENDING_TASKS or len(task_results) >= MAX_TASKS:
-            raise HTTPException(503, "Task queue is full; wait for existing tasks to finish")
-        task_results[task_id] = {
-            "task_id": task_id, "status": "queued", "stage": "queued", "command": label,
-            "submitted_at": now, "started_at": None, "completed_at": None,
-            "result": None, "progress_percent": None, "cancel_requested": False,
-            "_cancel_event": event,
-        }
-        if task_executor is None:
-            task_executor = ThreadPoolExecutor(max_workers=TASK_WORKERS, thread_name_prefix="bear-task")
-        try:
-            task_executor.submit(run)
-        except Exception:
-            del task_results[task_id]
-            raise
-    return {"success": True, "async": True, "task_id": task_id, "status": "queued",
-            "message": f"Poll GET /api/tasks/{task_id} for progress and results"}
-
 # ============================================================================
 # FILE OPERATIONS MANAGER
 # ============================================================================
@@ -837,44 +589,6 @@ python_env_manager = PythonEnvironmentManager()
 
 
 # ============================================================================
-# UTILITY FUNCTIONS
-# ============================================================================
-
-def find_ghidra_headless():
-    """Find the analyzeHeadless script path"""
-    import glob
-    # Check common locations
-    possible_paths = [
-        shutil.which("analyzeHeadless"),
-        os.environ.get("GHIDRA_HEADLESS"),
-        os.path.expanduser("~/Documents/ghidra/ghidra_12.0_PUBLIC_20251205/ghidra_12.0_PUBLIC/support/analyzeHeadless"),
-        "/opt/ghidra/support/analyzeHeadless",
-        "/usr/local/ghidra/support/analyzeHeadless",
-    ]
-
-    for path in possible_paths:
-        if path and os.path.isfile(path) and os.access(path, os.X_OK):
-            return path
-
-    # Try to find it dynamically
-    patterns = [
-        os.path.expanduser("~/Ghidra/*/support/analyzeHeadless"),
-        os.path.expanduser("~/ghidra/*/support/analyzeHeadless"),
-        os.path.expanduser("~/Documents/ghidra/*/*/support/analyzeHeadless"),
-        os.path.expanduser("~/Documents/ghidra/*/support/analyzeHeadless"),
-        os.path.expanduser("~/ghidra*/support/analyzeHeadless"),
-        "/opt/ghidra*/support/analyzeHeadless",
-        "/opt/ghidra/*/*/support/analyzeHeadless",
-    ]
-    for pattern in patterns:
-        for match in glob.glob(pattern):
-            if os.path.isfile(match) and os.access(match, os.X_OK):
-                return match
-
-    return None
-
-
-# ============================================================================
 # API ROUTES - HEALTH & SYSTEM
 # ============================================================================
 
@@ -906,7 +620,7 @@ def health_check(verbose: bool = False):
         **({"tools_detail": resolved} if verbose else {}),
         "cache_stats": cache.get_stats(),
         "telemetry": telemetry.get_stats(),
-        "uptime": time.time() - telemetry.stats["start_time"]
+        "uptime": time.time() - telemetry.start_time
     }
 
 
@@ -1001,7 +715,9 @@ def clear_cache():
 
 @app.get("/api/telemetry")
 def get_telemetry():
-    return telemetry.get_stats()
+    stats = telemetry.get_stats()
+    stats["ghidra"]["sessions"] = ghidra_sessions.stats()
+    return stats
 
 
 # ============================================================================
@@ -1172,8 +888,6 @@ def run_ghidra(params: Dict[str, Any], mode: str, script_name: str,
                script_target: str, extra_args: Optional[list[str]] = None, *,
                metrics: dict | None = None) -> Dict[str, Any]:
     """Use the same locked, parsed pipeline for synchronous and asynchronous calls."""
-    from bear.ghidra import run_project
-
     binary = params["binary"]
     if not Path(binary).is_file():
         raise ValueError(f"Binary not found: {binary}")
@@ -1185,44 +899,11 @@ def run_ghidra(params: Dict[str, Any], mode: str, script_name: str,
             lambda: run_ghidra({**params, "async_mode": False}, mode, script_name, script_target, extra_args),
             label=f"ghidra_{mode}",
         )
-    started = time.monotonic()
-    metrics = metrics if metrics is not None else {}
-    headless = str(Path(headless).resolve())
     inspection = Inspection(binary, str(Path(binary).resolve()), mode, script_name,
                             (script_target, *(extra_args or [])), params.get("timeout") or command_timeout())
-    backend = os.getenv("BEAR_GHIDRA_BACKEND", "headless")
-    if backend not in {"headless", "pyghidra"}:
-        raise ValueError("BEAR_GHIDRA_BACKEND must be headless or pyghidra")
-    if backend == "pyghidra":
-        from importlib.util import find_spec
-
-        if find_spec("pyghidra") is None or find_spec("jpype") is None:
-            raise ValueError("PyGhidra requires pyghidra and JPype1 from the Ghidra installation")
-    query = inspection.identity(backend)
-
-    def inspect(project: Path, reuse: bool) -> Dict[str, Any]:
-        if reuse and backend == "pyghidra":
-            metrics["backend"] = backend
-            return ghidra_sessions.inspect(Path(headless), project, query["script_sha256"],
-                                           inspection, check_task_cancelled, metrics)
-        metrics["backend"] = "headless"
-        return inspection.headless(headless, project, reuse, execute_command, update_task_progress,
-                                   check_task_cancelled, metrics)
-
-    result = run_project(inspection.resolved_binary, headless, inspect, check_task_cancelled, update_task_progress,
-                         query=query, cache=ghidra_cache if cache_enabled() else None, metrics=metrics,
-                         snapshot=backend == "pyghidra")
-    if result.get("success"):
-        payload = result.get("decompiled", result.get("disassembled", result))
-        failures = [item for item in payload.get("functions", []) if item.get("error")]
-        if payload.get("error") or failures:
-            # A failed query does not invalidate a successfully saved analysis.
-            result = {**result, "success": False,
-                      "error": payload.get("error") or f"{len(failures)} function(s) failed",
-                      "partial": bool(failures) and len(failures) < len(payload["functions"])}
-    metrics["elapsed_ms"] = round((time.monotonic() - started) * 1000, 3)
-    logger.info("Ghidra mode=%s success=%s metrics=%s", mode, result.get("success"), metrics)
-    return result
+    return run_inspection(inspection, Path(headless).resolve(), sessions=ghidra_sessions, cache=ghidra_cache,
+                          execute=execute_command, check_cancelled=check_task_cancelled,
+                          progress=update_task_progress, telemetry=telemetry, metrics=metrics)
 
 
 def run_ghidra_inspection(params: Dict[str, Any], mode: str, extra_args: list[str]) -> Dict[str, Any]:
@@ -1507,65 +1188,6 @@ def pwninit(params: PwninitRequest):
 # ============================================================================
 # API ROUTES - ASYNC TASKS
 # ============================================================================
-
-@app.get("/api/tasks")
-def list_tasks(offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=200)):
-    """Page task summaries without duplicating their results."""
-    with task_lock:
-        tasks = []
-        entries = list(task_results.items())
-        for task_id, info in entries[offset:offset + limit]:
-            entry = {
-                "task_id": task_id,
-                "status": info["status"],
-                "submitted_at": info["submitted_at"],
-                "started_at": info["started_at"],
-                "completed_at": info["completed_at"],
-                "command": info["command"],
-                "progress_percent": info.get("progress_percent"),
-                "stage": info.get("stage", info["status"]),
-                "cancel_requested": info.get("cancel_requested", False),
-            }
-            if info["status"] == "running" and info["started_at"]:
-                entry["runtime_seconds"] = round(time.time() - info["started_at"], 1)
-            tasks.append(entry)
-    end = min(len(entries), offset + limit)
-    return {"success": True, "total": len(entries), "tasks": tasks,
-            "offset": offset, "next_offset": end if end < len(entries) else None}
-
-
-@app.get("/api/tasks/{task_id}")
-def get_task(task_id):
-    """Get the status and result of a specific async task"""
-    with task_lock:
-        info = task_results.get(task_id)
-        if info is not None:
-            info = {key: value for key, value in info.items() if not key.startswith("_")}
-    if info is None:
-        return JSONResponse(status_code=404, content={"error": f"Task not found: {task_id}"})
-    response = {key: value for key, value in info.items() if key not in ("result", "command")}
-    if info["status"] == "running" and info["started_at"]:
-        response["runtime_seconds"] = round(time.time() - info["started_at"], 1)
-    if info["status"] in ("completed", "failed") and info["result"] is not None:
-        response["result"] = info["result"]
-    return response
-
-
-@app.delete("/api/tasks/{task_id}")
-def cancel_task(task_id):
-    """Request cancellation; report cancelled only once the worker has cleaned up."""
-    with task_lock:
-        info = task_results.get(task_id)
-        if info is None:
-            raise HTTPException(404, f"Task not found: {task_id}")
-        status = info["status"]
-        if status in ("completed", "failed", "cancelled"):
-            return JSONResponse(status_code=400, content={
-                "success": False, "task_id": task_id, "error": f"Task already {status}, cannot cancel"})
-        info["cancel_requested"] = True
-        info["_cancel_event"].set()
-    return {"success": True, "task_id": task_id, "status": status, "cancel_requested": True}
-
 
 @app.get("/api/artifacts/{artifact_id}", response_class=JSONResponse)
 def get_artifact(artifact_id: str, offset: int = Query(0, ge=0), limit: int = Query(8192, ge=1, le=8192)):

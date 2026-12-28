@@ -6,9 +6,9 @@ import mmap
 import os
 import re
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
 
 from bear.artifacts import DEFAULT_MAX_OUTPUT_BYTES, artifact_path
 from bear.ghidra import build_command, validate_args
@@ -38,6 +38,9 @@ def parse_output(output: bytes | bytearray | mmap.mmap, metrics: dict, *, import
     payload = json.loads(output[start + len(START):end])
     if not isinstance(payload, dict):
         raise ValueError("Ghidra output did not contain a JSON object")
+    rows = payload.get("functions", [])
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise ValueError("Invalid Ghidra function list")
     return payload
 
 
@@ -66,6 +69,10 @@ class Inspection:
         }
 
     def response(self, inspected: dict) -> dict:
+        if self.mode in ("functions", "decompile", "disassemble") and "functions" not in inspected:
+            raise ValueError("Missing Ghidra function list")
+        if self.mode == "decompile" and len(self.args) > 1 and len(inspected["functions"]) != len(self.args) - 1:
+            raise ValueError("Incomplete Ghidra decompilation batch")
         if self.mode in ("decompile", "disassemble"):
             key = "decompiled" if self.mode == "decompile" else "disassembled"
             target = list(self.args[1:]) if len(self.args) > 1 else self.args[0]
@@ -92,7 +99,8 @@ class Inspection:
                     inspected = parse_output(out, metrics, imported=not reuse)
             else:
                 inspected = parse_output(result.get("stdout", "").encode(), metrics, imported=not reuse)
-        except (ValueError, OSError, KeyError) as exc:
+            response = self.response(inspected)
+        except (ValueError, OSError, KeyError, RecursionError) as exc:
             failure = {"success": False, "error": f"Failed to parse Ghidra {self.mode} output: {exc}",
                        "raw_output": result.get("stdout", "")}
             for field in ("stderr", "stdout_artifact", "stderr_artifact"):
@@ -100,4 +108,4 @@ class Inspection:
                     failure[field] = result[field]
             return failure
         metrics["parse_ms"] = round((time.monotonic() - start) * 1000, 3)
-        return self.response(inspected)
+        return response

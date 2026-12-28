@@ -428,9 +428,7 @@ def test_server_pe_checksec_and_readelf_never_run_elf_commands(pe_path):
 
 def test_batch_endpoint_returns_parent_submission_envelope(pe_path):
     submission = {"success": True, "async": True, "task_id": "test-task", "status": "queued"}
-    with patch("bear.server.submit_task", return_value=submission, create=True) as submit, \
-            patch("bear.server.update_task_progress", create=True), \
-            patch("bear.server.check_task_cancelled", create=True):
+    with patch("bear.tasks.submit_task", return_value=submission) as submit:
         result = analysis.batch_resources(analysis.ResourceBatchRequest(binary=str(pe_path), operation="sha256"))
     assert result == submission
     assert callable(submit.call_args.args[0])
@@ -459,12 +457,12 @@ def wait_for_resource_task(client, task_id):
 
 @pytest.fixture
 def resource_api(tmp_path, monkeypatch):
-    from bear import server
+    from bear import server, tasks
 
     monkeypatch.setenv("BEAR_ARTIFACT_DIR", str(tmp_path / "artifacts"))
     monkeypatch.delenv("BEAR_MAX_ARTIFACT_BYTES", raising=False)
-    with server.task_lock:
-        previous_executor = server.task_executor
+    with tasks.task_lock:
+        previous_executor = tasks.task_executor
     task_ids = []
     # Do not enter the global lifespan: its shutdown cancels unrelated tasks.
     client = TestClient(server.app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000))
@@ -479,17 +477,17 @@ def resource_api(tmp_path, monkeypatch):
                 wait_for_resource_task(client, task_id)
         finally:
             executor = None
-            with server.task_lock:
-                active = any(info["status"] in ("queued", "running") for info in server.task_results.values())
+            with tasks.task_lock:
+                active = any(info["status"] in ("queued", "running") for info in tasks.task_results.values())
                 if task_ids and previous_executor is None and not active:
-                    executor, server.task_executor = server.task_executor, None
+                    executor, tasks.task_executor = tasks.task_executor, None
             if executor is not None:
                 executor.shutdown(wait=True)
-            with server.task_lock:
+            with tasks.task_lock:
                 for task_id in task_ids:
-                    info = server.task_results.get(task_id)
+                    info = tasks.task_results.get(task_id)
                     if info is not None and info["status"] not in ("queued", "running"):
-                        del server.task_results[task_id]
+                        del tasks.task_results[task_id]
             client.close()
 
 

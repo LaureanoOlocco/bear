@@ -327,7 +327,7 @@ public class InspectBinary extends GhidraScript {
         json.append("  ").append(body).append("\n");
         json.append("}\n");
         json.append("===BEAR_JSON_END===");
-        println(json.toString());
+        if (!monitor.isCancelled()) println(json.toString());
     }
 
     private void emitError(String message) {
