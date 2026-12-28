@@ -184,6 +184,9 @@ dev = [
     { name = "hypothesis" },
     { name = "pytest" },
 ]
+ghidra = [
+    { name = "bear", extra = ["pyghidra"] },
+]
 
 [package.metadata]
 requires-dist = [
@@ -207,6 +210,7 @@ dev = [
     { name = "hypothesis", specifier = ">=6.0.0,<7.0.0" },
     { name = "pytest", specifier = ">=8.0.0,<9.0.0" },
 ]
+ghidra = [{ name = "bear", extras = ["pyghidra"] }]
 
 [[package]]
 name = "beartype"

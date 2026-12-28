@@ -7,21 +7,24 @@ All notable changes to BEAR will be documented in this file.
 - Cache verified Ghidra results under the project lock and expose cache stats.
 - Add paginated, filtered function listings and bounded decompilation batches
   to the existing API and MCP tools.
-- Add an opt-in PyGhidra backend with isolated JVMs, idle eviction, cancellation
-  and recovery. Headless remains the default and performs all initial imports.
+- Automatically use isolated PyGhidra JVMs for repeated inspections when the
+  prerequisites are available. Keep `analyzeHeadless` for imports and as the
+  fallback. Support idle eviction, cancellation and worker recovery.
+- Add read-only MCP `ghidra_pyghidra` and `GET /api/tools/ghidra/pyghidra`
+  for backend selection, versions, cache and session status.
 - Publish rolling latency and failure counts via `get_telemetry` and `/api/telemetry`.
 - Resolve decompilation batches with one name scan, including names like `add0`.
 - Separate task scheduling, command caching, telemetry and Ghidra backend selection
-  from the API server. Keep existing HTTP routes, MCP tool names and defaults.
+  from the API server. Keep existing HTTP routes, MCP tool names and request defaults.
 - Add static ELF/PE benchmarks, an optional median speed check and real Ghidra
   integration tests covering the MCP and API contracts.
 - Compare repeated MCP calls with 1.5.0 and report the [measured latencies](benchmarks/README.md)
   for headless execution, warm workers and cache hits.
 
-**Upgrade:** restart the backend and MCP client to load the updated schemas.
-The result cache is on by default; set `BEAR_GHIDRA_CACHE_ENABLED=false` to
-disable it. For warm sessions run
-`BEAR_GHIDRA_BACKEND=pyghidra uv run --extra pyghidra bear-server`. Use a
+**Upgrade:** `uv run bear-server` now includes PyGhidra and JPype. Wheel
+installations can add the `pyghidra` extra. Restart the server and MCP client
+to load the new schemas. Set `BEAR_GHIDRA_BACKEND=headless` to disable warm
+sessions or `BEAR_GHIDRA_CACHE_ENABLED=false` to disable result caching. Use a
 project directory owned by the server user, with no group or world write access
 and no symlink at its root.
 

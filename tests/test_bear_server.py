@@ -45,7 +45,8 @@ class TestAccess:
         with TestClient(app, base_url="http://localhost", client=("192.0.2.5", 50000)) as remote:
             assert remote.get("/api/tasks").status_code == 403
 
-    @pytest.mark.parametrize("path", ["/health", "/api/tasks", "/openapi.json", "/api/artifacts/invalid"])
+    @pytest.mark.parametrize("path", ["/health", "/api/tasks", "/openapi.json", "/api/artifacts/invalid",
+                                      "/api/tools/ghidra/pyghidra"])
     def test_token_applies_to_all_routes(self, client, path, monkeypatch):
         monkeypatch.setattr(bear_server, "API_TOKEN", "test-secret")
         response = client.get(path)
@@ -342,6 +343,9 @@ def ghidra_files(tmp_path, monkeypatch):
     properties = headless.parent.parent / "Ghidra" / "application.properties"
     properties.parent.mkdir()
     properties.write_text("application.version=12.1")
+    jar = properties.parent / "Features" / "PyGhidra" / "lib" / "PyGhidra.jar"
+    jar.parent.mkdir(parents=True)
+    jar.touch()
     monkeypatch.setenv("BEAR_GHIDRA_PROJECT_DIR", str(tmp_path / "projects"))
     monkeypatch.setattr(bear_server, "find_ghidra_headless", lambda: str(headless))
     monkeypatch.setattr(bear_server, "check_task_cancelled", lambda: None, raising=False)
@@ -410,9 +414,73 @@ class TestGhidraEndpoints:
         binary, _, execute = ghidra_files
         monkeypatch.setenv("BEAR_GHIDRA_BACKEND", backend)
         with patch("importlib.util.find_spec", return_value=None):
+            status = client.get("/api/tools/ghidra/pyghidra").json()
             result = client.post("/api/tools/ghidra/functions", json={"binary": str(binary)})
         assert result.status_code == 400 and "pyghidra" in result.json()["error"]
+        assert not status["success"] and status["effective_backend"] is None
+        assert status["error"] == result.json()["error"]
         execute.assert_not_called()
+
+    def test_pyghidra_status_without_launcher(self, client, monkeypatch, mock_execute_command):
+        monkeypatch.delenv("BEAR_GHIDRA_BACKEND", raising=False)
+        monkeypatch.setattr(bear_server, "find_ghidra_headless", lambda: None)
+        status = client.get("/api/tools/ghidra/pyghidra").json()
+        assert not status["success"] and "GHIDRA_HEADLESS" in status["error"]
+        assert not status["headless_available"] and not status["pyghidra_available"]
+        assert status["effective_backend"] is None and status["ghidra_version"] is None
+        mock_execute_command.assert_not_called()
+
+    @pytest.mark.parametrize("missing", ["pyghidra", "jpype", "_jpype", "jar", "version", "old"])
+    def test_automatic_headless_fallback(self, missing, ghidra_files, client, monkeypatch):
+        binary, launcher, execute = ghidra_files
+        monkeypatch.delenv("BEAR_GHIDRA_BACKEND")
+        monkeypatch.setenv("BEAR_GHIDRA_CACHE_ENABLED", "false")
+        ghidra = launcher.parent.parent / "Ghidra"
+        if missing == "jar":
+            (ghidra / "Features/PyGhidra/lib/PyGhidra.jar").unlink()
+        elif missing == "old":
+            (ghidra / "application.properties").write_text("application.version=11.4")
+        elif missing == "version":
+            (ghidra / "application.properties").unlink()
+        with patch("importlib.util.find_spec", side_effect=lambda mod: None if mod == missing else object()), \
+                patch.object(bear_server.ghidra_sessions, "inspect") as inspect:
+            status = client.get("/api/tools/ghidra/pyghidra").json()
+            assert status["configured_backend"] == "auto" and status["effective_backend"] == "headless"
+            assert status["success"] and not status["pyghidra_available"]
+            assert status["pyghidra_unavailable_reason"] and not status["cache_enabled"]
+            execute.assert_not_called()
+            for _ in range(2):
+                assert client.post("/api/tools/ghidra/functions", json={"binary": str(binary)}).json()["success"]
+            assert execute.call_count == 2 and "-process" in execute.call_args.args[0]
+            inspect.assert_not_called()
+
+    @pytest.mark.parametrize("configured", [None, "auto", "pyghidra", "headless"])
+    def test_backend_discovery_matches_use(self, configured, ghidra_files, client, monkeypatch):
+        binary, _, execute = ghidra_files
+        if configured is None:
+            monkeypatch.delenv("BEAR_GHIDRA_BACKEND")
+        else:
+            monkeypatch.setenv("BEAR_GHIDRA_BACKEND", configured)
+        selected = "headless" if configured == "headless" else "pyghidra"
+        with patch("importlib.util.find_spec", return_value=object()), \
+                patch.object(bear_server.ghidra_sessions, "inspect", return_value={"success": True}) as inspect:
+            status = client.get("/api/tools/ghidra/pyghidra").json()
+            assert status["success"] and status["configured_backend"] == (configured or "auto")
+            assert status["pyghidra_available"] and status["ghidra_version"] == "12.1"
+            assert status["effective_backend"] == selected and status["initial_import_backend"] == "headless"
+            assert status["cache_enabled"] and status["custom_scripts"] is False
+            assert status["sessions"] == bear_server.ghidra_sessions.stats()
+            assert str(binary.parent) not in str(status)
+            execute.assert_not_called()
+            inspect.assert_not_called()
+            url = "/api/tools/ghidra/functions"
+            for _ in range(2):
+                assert client.post(url, json={"binary": str(binary)}).json()["success"]
+            assert execute.call_count == 1 and "-import" in execute.call_args.args[0]
+            inspect.assert_not_called()  # A cache hit must not open a worker.
+            assert client.post(url, json={"binary": str(binary), "limit": 3}).json()["success"]
+            assert inspect.call_count == (1 if selected == "pyghidra" else 0)
+            assert execute.call_count == (1 if selected == "pyghidra" else 2)
 
     @pytest.mark.parametrize("symlink", [False, True])
     def test_unsafe_project_root_rejected(self, ghidra_files, client, symlink):
@@ -516,11 +584,12 @@ class TestGhidraEndpoints:
             assert client.post(url + "functions", json={**page, **invalid}).status_code == 400
         assert execute.call_count == 2
 
-    def test_worker_failure_preserves_ready_snapshot(self, ghidra_files, monkeypatch):
+    @pytest.mark.parametrize("backend", ["auto", "pyghidra"])
+    def test_worker_failure_preserves_ready_snapshot(self, ghidra_files, monkeypatch, backend):
         binary, _, execute = ghidra_files
         params = bear_server.GhidraFunctionsRequest(binary=str(binary))
         assert bear_server.ghidra_functions(params)["success"]
-        monkeypatch.setenv("BEAR_GHIDRA_BACKEND", "pyghidra")
+        monkeypatch.setenv("BEAR_GHIDRA_BACKEND", backend)
         worker = MagicMock(return_value={"success": False, "error": "worker failed"})
         monkeypatch.setattr(bear_server.ghidra_sessions, "inspect", worker)
         with patch("importlib.util.find_spec", return_value=object()):

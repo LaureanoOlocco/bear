@@ -56,7 +56,7 @@ from bear.files import FileOperationsManager, private_directory
 from bear.ghidra import DisassembleRequest
 from bear.ghidra_backend import Inspection
 from bear.ghidra_cache import ResultCache
-from bear.ghidra_service import find_ghidra_headless, run_inspection
+from bear.ghidra_service import find_ghidra_headless, pyghidra_status, run_inspection
 from bear.ghidra_sessions import SessionPool
 from bear.models import (
     BinwalkRequest,
@@ -909,6 +909,13 @@ def run_ghidra(params: Dict[str, Any], mode: str, script_name: str,
 def run_ghidra_inspection(params: Dict[str, Any], mode: str, extra_args: list[str]) -> Dict[str, Any]:
     """Run the shared Ghidra inspection script and parse its JSON output."""
     return run_ghidra(params, mode, "InspectBinary.java", mode, extra_args)
+
+
+@app.get("/api/tools/ghidra/pyghidra")
+def ghidra_pyghidra():
+    """Report backend selection and prerequisites without starting an inspection."""
+    launcher = find_ghidra_headless()
+    return pyghidra_status(Path(launcher).resolve() if launcher else None, ghidra_sessions)
 
 
 @app.post("/api/tools/ghidra/decompile")

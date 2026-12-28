@@ -25,7 +25,11 @@ pyghidra = ["pyghidra==3.1.0", "jpype1==1.5.2"]
 bear-mcp = "bear.mcp:main"
 bear-server = "bear.server:main"
 
+[tool.uv]
+default-groups = ["dev", "ghidra"]
+
 [dependency-groups]
+ghidra = ["bear[pyghidra]"]
 dev = [
     "hypothesis>=6.0.0,<7.0.0",
     "pytest>=8.0.0,<9.0.0",

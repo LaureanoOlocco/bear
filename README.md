@@ -20,7 +20,7 @@ BEAR (Binary Exploitation & Automated Reversing) is an MCP (Model Context Protoc
 The API backend is built with FastAPI and Pydantic, while the MCP layer uses standalone FastMCP.
 
 For interactive static analysis, see [paged queries and batches](#interactive-static-analysis)
-and [persistent JVMs](#optional-persistent-jvms). Upgrading from 1.5 keeps existing
+and [automatic PyGhidra selection](#automatic-pyghidra-selection). Upgrading from 1.5 keeps existing
 MCP tool names and request defaults. Restart both processes to load the updated schemas.
 
 ## Features
@@ -45,6 +45,11 @@ cd bear
 # Install dependencies with uv
 uv sync --python 3.13
 ```
+
+The default `uv` environment includes PyGhidra and JPype. Ghidra itself and
+its JDK are installed separately. For a smaller environment, use
+`uv sync --no-group ghidra` and pass `--no-group ghidra` to `uv run` as well.
+The wheel keeps these Python dependencies in the optional `pyghidra` extra.
 
 ### Required Tools
 
@@ -144,12 +149,10 @@ objdump-specific arguments and metadata. Set `GHIDRA_HEADLESS` to the full
 `support/analyzeHeadless` path if discovery does not find your installation.
 
 All Ghidra operations share one persistent analyzed project per binary, protected
-by an OS file lock. Different functions and inspection modes reuse it with
-`-process -noanalysis`; identical-binary requests are serialized. Changed binary
+by an OS file lock. Requests for the same binary are serialized. Changed binary
 contents or Ghidra identity invalidate reuse, and failed imports are not published
-as ready projects. Projects survive backend restarts. The default `headless`
-backend starts a JVM for each cache miss. Content checks still read the binary
-before and after a successful query, including cache hits.
+as ready projects. Projects survive backend restarts. Content checks read the
+binary before and after a successful query, including cache hits.
 
 ### Interactive static analysis
 
@@ -188,16 +191,34 @@ worker startup, warm PyGhidra and cache hits. Each row shows the sample count,
 failures, median and P95 latency in milliseconds, including lock wait and file
 verification. These in-memory windows reset when the server restarts.
 
-### Optional persistent JVMs
+### Automatic PyGhidra selection
 
-Tested with Ghidra 12.1, PyGhidra 3.1.0 and Python 3.13 on Linux. Run the
-backend with the optional dependencies, keeping your existing MCP client:
+`uv run bear-server` defaults to `BEAR_GHIDRA_BACKEND=auto`. Keep your
+existing MCP client configuration. All five Ghidra inspection tools share
+the server's choice:
 
-```bash
-BEAR_GHIDRA_BACKEND=pyghidra uv run --extra pyghidra bear-server
-```
+- `auto` prefers PyGhidra for uncached queries on analyzed projects. If the
+  Python modules, Ghidra 12.0+ version information or `PyGhidra.jar` are
+  missing, BEAR uses `analyzeHeadless -process -noanalysis`.
+- `headless` starts a JVM on each cache miss.
+- `pyghidra` requires the PyGhidra prerequisites and reports an error if any
+  are missing. All modes require `analyzeHeadless` for initial imports.
 
-The initial import still uses `analyzeHeadless`. The first uncached inspection
+Call `ghidra_pyghidra()` over MCP or `GET /api/tools/ghidra/pyghidra` to
+check `configured_backend`, `effective_backend`, `pyghidra_available`,
+`pyghidra_unavailable_reason`, versions, cache settings and session counts.
+This read-only check inspects the **server** environment without loading Java,
+opening a project or running a test analysis. `effective_backend` is `null`
+if the server cannot select a usable backend. A successful check does not
+guarantee JVM startup. Use `get_telemetry` to see actual calls by backend.
+
+For automation, a client can page `ghidra_functions` with `limit=100` and
+`fields=["name","address"]`, passing each `next_offset` as `offset` until it
+is `null`. Send selected entries to `ghidra_decompile` in batches of up to
+32. The discovery tool takes no arguments. Shared workers run only BEAR's
+bundled inspections (`custom_scripts=false`).
+
+Tested with Ghidra 12.1, PyGhidra 3.1.0 and Python 3.13 on Linux. The first uncached inspection
 of an existing project starts a separate process, copies the analyzed project
 to a private snapshot and opens it there. Later calls reuse the program and
 JVM. Budget disk space for one additional project copy per active session.
@@ -208,8 +229,7 @@ Timeout, cancellation or worker failure discards the affected worker. A fresh
 request can reopen the verified original. BEAR does not replay a failed call.
 Idle expiration, eviction and normal shutdown remove the snapshot. An abrupt
 server kill can leave `session-*` directories under the project root. Clean
-those only while BEAR and all workers are stopped. Restart with
-`BEAR_GHIDRA_BACKEND=headless` to use the default backend again.
+those only while BEAR and all workers are stopped.
 
 ### Reproduce Ghidra measurements
 
@@ -344,7 +364,7 @@ resource and batches to 256 MiB total; explicit limits are capped by the schema.
 | `BEAR_GHIDRA_CACHE_ENABLED` | `true` | Enable Ghidra result reads and writes |
 | `BEAR_CACHE_TTL` | `3600` | Expiration in seconds for both caches |
 | `BEAR_CACHE_SIZE_LIMIT` | `1073741824` | Disk budget in bytes per cache |
-| `BEAR_GHIDRA_BACKEND` | `headless` | `headless` or `pyghidra` |
+| `BEAR_GHIDRA_BACKEND` | `auto` | Prefer PyGhidra when available; force `headless` or `pyghidra` to override |
 | `BEAR_GHIDRA_MAX_SESSIONS` | `2` | Maximum concurrent PyGhidra JVMs per backend |
 | `BEAR_GHIDRA_IDLE_TIMEOUT` | `900` | Idle seconds before snapshot removal |
 | `BEAR_GHIDRA_HEAP_MB` | `1024` | Maximum Java heap per PyGhidra JVM in MiB |

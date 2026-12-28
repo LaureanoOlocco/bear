@@ -359,6 +359,18 @@ def setup_mcp_server(bear_client: BearClient) -> FastMCP:
             logger.error(f"Binary triage failed for {binary}")
         return result
 
+    @mcp.tool(annotations=READ_ONLY)
+    def ghidra_pyghidra() -> dict[str, Any]:
+        """Check server-side PyGhidra availability, versions, backend selection, cache and JVM sessions.
+
+        This optional check starts no JVM. Imports use analyzeHeadless. The five Ghidra
+        inspection tools automatically use the effective backend on subsequent cache misses.
+        For automation, page ghidra_functions with limit=100 and pass each next_offset as
+        offset. Send up to 32 names or addresses to ghidra_decompile(functions=...). Shared JVMs run only
+        BEAR's bundled inspections; this tool accepts no Python or Java scripts.
+        """
+        return bear_client.safe_get("api/tools/ghidra/pyghidra")
+
     @mcp.tool(annotations=LOCAL_OUTPUT)
     def ghidra_decompile(binary: str, function: str = "all", timeout: int | None = None,
                          async_mode: bool = False, functions: list[str] | None = None) -> Dict[str, Any]:

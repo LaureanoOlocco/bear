@@ -56,8 +56,12 @@ def test_real_inspections(ghidra_api, tmp_path, monkeypatch, fmt):
     assert [item["name"] for item in expected] == ["main", first["name"], first["name"]]
     assert expected[1] == expected[2]
 
-    monkeypatch.setenv("BEAR_GHIDRA_BACKEND", "pyghidra")
+    monkeypatch.delenv("BEAR_GHIDRA_BACKEND")
+    status = ghidra_api.get("/api/tools/ghidra/pyghidra").json()
+    assert status["configured_backend"] == "auto" and status["effective_backend"] == "pyghidra", status
+    assert status["sessions"]["active"] == 0
     assert inspect("functions") == listing
+    assert ghidra_api.get("/api/tools/ghidra/pyghidra").json()["sessions"]["active"] == 1
     assert inspect("decompile", functions=targets) == reference
     assert inspect("disassemble", function=first["name"])["disassembled"]["functions"][0]["instructions"]
     projected = []
@@ -89,8 +93,16 @@ def test_real_inspections(ghidra_api, tmp_path, monkeypatch, fmt):
 
             monkeypatch.setattr(backend.session, "request", request)
             async with Client(mcp.setup_mcp_server(backend)) as client:
+                status = (await client.call_tool("ghidra_pyghidra", {})).structured_content
+                assert status["effective_backend"] == "pyghidra" and status["sessions"]["active"] == 0
+                assert status["cache_enabled"] and status["custom_scripts"] is False
+                assert set(status["inspection_tools"]) == {
+                    tool.name for tool in await client.list_tools()
+                    if tool.name.startswith("ghidra_") and tool.name != "ghidra_pyghidra"
+                }
                 result = await client.call_tool("ghidra_decompile", {"binary": binary, "functions": targets})
                 return result.structured_content
 
     assert asyncio.run(cached_batch()) == reference
     assert server.ghidra_cache.stats()["hits"] == 1
+    assert server.ghidra_sessions.stats()["active"] == 0

@@ -87,7 +87,7 @@ def test_all_tools_advertise_effects_without_backend(server, http):
 
     annotations = asyncio.run(inspect_tools())
     http.assert_not_called()
-    assert len(annotations) == 49
+    assert len(annotations) == 50
     for hints in annotations.values():
         assert hints is not None
         assert all(isinstance(value, bool) for value in (
@@ -96,6 +96,7 @@ def test_all_tools_advertise_effects_without_backend(server, http):
         if hints.readOnlyHint:
             assert not hints.destructiveHint and hints.idempotentHint
     assert annotations["read_artifact"].readOnlyHint
+    assert annotations["ghidra_pyghidra"].readOnlyHint
     assert annotations["delete_file"].destructiveHint
     assert not annotations["modify_file"].idempotentHint
     assert not annotations["pe_resources_extract"].readOnlyHint
@@ -132,6 +133,23 @@ def test_rejects_invalid_configured_token(monkeypatch, value):
     monkeypatch.setenv("BEAR_API_TOKEN", value)
     with pytest.raises(ValueError, match="BEAR_API_TOKEN"):
         bear_mcp.BearClient("http://127.0.0.1")
+
+
+def test_ghidra_pyghidra_reports_remote_capabilities_without_script_input(server, http):
+    status = {"success": True, "effective_backend": "headless", "custom_scripts": False}
+    http.return_value = response(status)
+
+    async def check():
+        async with Client(server) as client:
+            tools = {tool.name: tool for tool in await client.list_tools()}
+            assert tools["ghidra_pyghidra"].inputSchema["properties"] == {}
+            return (await client.call_tool("ghidra_pyghidra", {})).structured_content
+
+    assert asyncio.run(check()) == status
+    http.assert_called_once_with(
+        "GET", "http://backend.test/api/tools/ghidra/pyghidra", timeout=(3, 300),
+        allow_redirects=False, params={},
+    )
 
 
 def test_http_timeout_is_independent_of_ghidra_timeout(server, bear_client, http):
