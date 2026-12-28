@@ -15,6 +15,8 @@ All notable changes to BEAR will be documented in this file.
   from the API server. Keep existing HTTP routes, MCP tool names and defaults.
 - Add static ELF/PE benchmarks, an optional median speed check and real Ghidra
   integration tests covering the MCP and API contracts.
+- Compare repeated MCP calls with 1.5.0 and report the [measured latencies](benchmarks/README.md)
+  for headless execution, warm workers and cache hits.
 
 **Upgrade:** restart the backend and MCP client to load the updated schemas.
 The result cache is on by default; set `BEAR_GHIDRA_CACHE_ENABLED=false` to

@@ -235,19 +235,9 @@ Increase `--repeats` for meaningful tail percentiles.
 median is as slow as or slower than the headless median for that fixture and
 operation. JSON output is still written on a timing regression.
 
-Example: single-function decompilation on Linux x86-64 with Ghidra 12.1,
-PyGhidra 3.1.0 and Python 3.13.13 (`--sizes 1024 --repeats 3`). Each value
-is a median for one generated fixture. These samples illustrate the cost
-of repeated queries on small arithmetic functions.
-
-| Format | Headless, analyzed project | Warm PyGhidra | Cache hit |
-|---|---:|---:|---:|
-| ELF | 6,944 ms | 258 ms | 3.02 ms |
-| PE | 6,448 ms | 245 ms | 3.05 ms |
-
-The first import and listing took 12.5 s (ELF) and 16.5 s (PE). Starting a
-worker and reopening the project for the first listing took another 8.0 s
-and 6.9 s, respectively. Larger inputs and more complex functions can differ.
+See the [BEAR 1.5.0 vs 2.0.0 comparison](benchmarks/README.md) for MCP
+latencies, backend timings, first-call costs and instructions to rerun both
+versions on the same inputs.
 
 Run the standard suite without a Ghidra installation, then enable the two
 integration tests on a machine with Ghidra and the build tools above:
